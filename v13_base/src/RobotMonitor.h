@@ -1,0 +1,43 @@
+#pragma once
+
+#include <stdint.h>
+
+enum class JumpEvent : uint8_t {
+  None = 0, Charge = 1, Extend = 2, Retract = 4, Complete = 8, Cancel = 16
+};
+
+struct RobotMonitorSample {
+  float batteryV;
+  float pitchDeg;
+  float accelZ;
+  float wheelRadPerSec;
+  int16_t leftTarget;
+  int16_t rightTarget;
+  int16_t chargeCount;
+  int16_t jumpCount;
+  bool controllerReady;
+  bool robotEnabled;
+  float pitchTargetDeg;
+  float pitchRateDegPerSec;
+  float motor1TargetV;
+  float motor2TargetV;
+  bool seated;
+  bool standingUp;
+  bool attitudeProtection;
+  bool fallDetected;
+  bool obstacleArmed;
+  bool obstacleActive;
+  bool superBalance;
+  bool actionActive;
+  float rollDeg;
+};
+
+void startRobotMonitor();
+void publishRobotMonitor(const RobotMonitorSample& sample, uint8_t events);
+
+#include "ActionStep.h"
+
+// The web task queues commands, and the main loop owns all actuator state.
+void setActionConsoleState(bool enabled, bool busy);
+bool takeConsoleStep(ActionStep& step);
+bool takeConsoleStop();

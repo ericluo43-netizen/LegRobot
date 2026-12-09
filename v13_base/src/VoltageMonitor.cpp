@@ -3,6 +3,7 @@
 
 // 初始化电压检测相关全局变量（与头文件声明对应）
 uint16_t bat_check_num = 0;
+float batteryVoltageV = NAN;
 esp_adc_cal_characteristics_t adc_chars;
 
 /**
@@ -35,6 +36,7 @@ void bat_check()
     sum = analogRead(BAT_PIN);
     uint32_t voltage = esp_adc_cal_raw_to_voltage(sum, &adc_chars);
     double battery = (voltage * 3.97) / 1000.0;
+    batteryVoltageV = battery;
 
     // 电量显示（LED_BAT引脚控制）
     if (battery >= 7.8){

@@ -9,6 +9,7 @@ Modify by Tommy 2025
 #include <SimpleFOC.h>
 #include <FS.h>
 #include "RGBController.h"   // RGB
+#include "RobotMonitor.h"
 #include "VoltageMonitor.h"  // 电源
 #include "XboxBluetooth.h"   // 蓝牙手柄
 #include "RobotActions.h"    // 动作处理
@@ -37,6 +38,21 @@ void jump_charge(); // 腿部弯曲（蓄能）
 // 动作处理函数
 void processControllerData(const XboxControllerNotificationParser& data);
 void runActionSequence();
+
+bool last_trigRT_pressed = false;
+bool actionConsole = false;
+bool consoleTriggerConsumed = false;
+bool consoleStepActive = false;
+bool consolePoseSet = false;
+bool consoleLsWasPressed = false;
+bool consoleLsUsedWithRt = false;
+bool consoleJumpSelected = false;
+bool consoleJumpActive = false;
+uint32_t consoleStepStarted = 0;
+uint32_t consoleJumpStarted = 0;
+ActionStep consoleStep{};
+void stopConsoleMotion();
+void updateActionConsole();
 
 
 const int deadZone = 10; // 摇杆死区阈值
@@ -279,7 +295,6 @@ Wrobot wrobot;
 void setup()
 {
   Serial.begin(115200);   // 通讯串口
-  while (!Serial);     // 等待串口连接（USB串口需此逻辑）
   Serial.println("参数调节就绪，格式：Kp=值;");
 
   Serial2.begin(1000000); // 腿部sts舵机
@@ -363,7 +378,10 @@ void setup()
   xboxControllerInit();
 
   delay(500);
+  startRobotMonitor();
 }
+
+static uint8_t monitorJumpEvents = 0;
 
 void loop()
 {
@@ -385,6 +403,8 @@ void loop()
 
   obstacle_loop();  // 越障跳跃控制
 
+  updateActionConsole();
+
   jump_loop();            // 跳跃动作
 
   leg_loop();             // 腿部动作控制
@@ -398,6 +418,7 @@ void loop()
 
   motor1.target = (-0.5) * (LQR_u + YAW_output); // target正数小车向前，负数向后
   motor2.target = (-0.5) * (LQR_u - YAW_output);
+  bool attitudeProtection = false;
 
   // fallRecoveryResetCounter作用：防止小车倒地后某个角度，陷入循环，motor.target一直=0
   // 向后倒地-31度，向前倒地（带支架）52度
@@ -406,6 +427,7 @@ void loop()
           || (LQR_angle > 35.0f && fallRecoveryResetCounter < 400) // 向前倒底 实测角度小于52度，并且完全倒地耗时较长
         )   
      && !sitting_down && robot_enabled && wrobot.joyy == 0) {
+          attitudeProtection = true;
           resetZeroPoint();
           fallRecoveryResetCounter++;
           motor1.target = 0;
@@ -414,6 +436,7 @@ void loop()
 
   // 大仰角倒地，轮子就不要转了 修改
   if (abs(LQR_angle) > 120.0f) {
+      attitudeProtection = true;
       motor1.target = 0;
       motor2.target = 0;
   }
@@ -528,6 +551,18 @@ void loop()
   // 设置轮部电机输出
   motor1.move();
   motor2.move();
+
+  publishRobotMonitor({
+    batteryVoltageV, LQR_angle, mpu6050.getAccZ(), LQR_speed,
+    static_cast<int16_t>(Position[0]), static_cast<int16_t>(Position[1]),
+    static_cast<int16_t>(jump_pre_flag), static_cast<int16_t>(jump_flag),
+    xboxController.isConnected() && !xboxController.isWaitingForFirstNotification(),
+    robot_enabled, pitch_zeropoint, LQR_gyro, motor1.target, motor2.target,
+    sitting_down != 0, stand_up_count != 0, attitudeProtection, is_falling,
+    obstacle_mode, obstacle_enconter_count != 0, super_balance_mode,
+    isExecutingAction || consoleStepActive, mpu6050.getAngleX()
+  }, monitorJumpEvents);
+  monitorJumpEvents = 0;
 
 } // loop()
 
@@ -813,10 +848,12 @@ void jump_loop()
   if ((wrobot.jump == 1) && (jump_pre_flag == 0))
   {
     jump_charge();
+    monitorJumpEvents |= static_cast<uint8_t>(JumpEvent::Charge);
     jump_pre_flag =  1;
   }
 
   if( abs(LQR_angle) > 20.0f && jump_pre_flag ==  1){ // 车身没有平稳，不能跳跃
+    monitorJumpEvents |= static_cast<uint8_t>(JumpEvent::Cancel);
     wrobot.jump = 0;
     jump_pre_flag = 0; // 重置跳跃准备标志
     jump_flag = 0; // 跳跃过程结束
@@ -874,6 +911,7 @@ void jump_loop()
 
       }else{ // 跳跃开始
 
+        monitorJumpEvents |= static_cast<uint8_t>(JumpEvent::Extend);
         jump_flag = 1;
         jump_pre_flag = 0; 
 
@@ -896,6 +934,7 @@ void jump_loop()
    // 跳跃中，腿部缩起来
   if( (jump_flag > 30) && (jump_flag < 35) )
   {
+    if (jump_flag == 31) monitorJumpEvents |= static_cast<uint8_t>(JumpEvent::Retract);
     ACC[0] = 0;
     ACC[1] = 0;
     Speed[0] = 0;
@@ -909,6 +948,7 @@ void jump_loop()
   // if (jump_flag > 200) //  2000=6s ,1s=2000/6=333.33
   if (jump_flag > 150) //  2000=6s ,1s=2000/6=333.33
   {
+    monitorJumpEvents |= static_cast<uint8_t>(JumpEvent::Complete);
     jump_flag = 0; // 跳跃过程结束
   }
 
@@ -997,6 +1037,23 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
 //             String(xboxController.xboxNotif.trigLT) + "," + // 左扳机键 （松开- 按下 0 -1023）
 //             String(xboxController.xboxNotif.trigRT) ; // 右扳机键 （松开- 按下 0 -1023）
 //   Serial.println(str);
+
+  const bool trigRT_pressed = remoteData.btnLS && remoteData.trigRT >= 128;
+  const bool trigRT_started = trigRT_pressed && !last_trigRT_pressed;
+  if (remoteData.btnLS && remoteData.trigRT > 0) consoleLsUsedWithRt = true;
+  const bool restorePose = consoleLsWasPressed && !remoteData.btnLS && !consoleLsUsedWithRt;
+  consoleLsWasPressed = remoteData.btnLS;
+  if (!remoteData.btnLS) consoleLsUsedWithRt = false;
+  last_trigRT_pressed = trigRT_pressed;
+  if (remoteData.trigRT == 0) consoleTriggerConsumed = false;
+  if (actionConsole && (trigRT_started || remoteData.btnLB)) {
+    if (trigRT_started) consoleTriggerConsumed = true;
+    actionConsole = false;
+    stopConsoleMotion();
+    setActionConsoleState(false, false);
+    if (!remoteData.btnLB) return;
+  }
+  if (actionConsole || (consoleTriggerConsumed && !remoteData.btnLB)) return;
 
  // 正在执行动作组，忽略其他指令
   if (isExecutingAction) {
@@ -1156,7 +1213,7 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
     }
 
     // 还原
-    if (remoteData.btnLS) {
+    if (restorePose) {
       roll_adjust = original_roll_adjust; 
       leg_height_base = original_leg_height_base;
       pitch_zeropoint = original_pitch_zeropoint;
@@ -1211,6 +1268,21 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
     back_jump_flag = 1;
   }
   last_btnA = remoteData.btnA; 
+
+  if (trigRT_started && robot_enabled && !sitting_down && !stand_up_count &&
+      !isExecutingAction && !obstacle_mode && !obstacle_enconter_count && !super_balance_mode && !is_falling && !jump_pre_flag &&
+      !jump_flag && !wrobot.jump && abs(LQR_angle) < 10.0f && abs(LQR_speed) < 0.5f &&
+      abs(convertedJ2PotY) <= deadZone &&
+      abs(dragon_head_mode ? convertedJ2PotX : convertedJ1PotX) <= deadZone) {
+    consoleTriggerConsumed = true;
+    actionConsole = true;
+    return;
+  }
+
+  // 跳跃 右摇杆按键
+
+  // Reserve the LS+RT chord for the web console, including before the RT threshold.
+  if (remoteData.btnLS && remoteData.trigRT > 0 && !obstacle_mode) return;
 
   // trigRT 根据扳机键按压力度调整振动力度
   if (xboxController.xboxNotif.trigRT > 0) {
@@ -1280,6 +1352,83 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
 }
 
 // 执行连续动作的函数
+void stopConsoleMotion() {
+  consoleStepActive = false;
+  consolePoseSet = false;
+  consoleJumpSelected = false;
+  if (consoleJumpActive && (jump_pre_flag || jump_flag)) {
+    jump_pre_flag = jump_flag = 0;
+    monitorJumpEvents |= static_cast<uint8_t>(JumpEvent::Cancel);
+  }
+  consoleJumpActive = false;
+  wrobot.joyx = wrobot.joyy = wrobot.jump = 0;
+  roll_adjust = original_roll_adjust;
+  leg_height_base = original_leg_height_base;
+  wrobot.acc0 = SERVO0_ACC;
+  wrobot.acc1 = SERVO1_ACC;
+  wrobot.speed0 = SERVO0_SPEED;
+  wrobot.speed1 = SERVO1_SPEED;
+  resetZeroPoint();
+}
+
+void updateActionConsole() {
+  if (!actionConsole) return;
+
+  const float pitch = mpu6050.getAngleY();
+  if (!wasConnected || !robot_enabled || sitting_down || is_falling ||
+      !isfinite(pitch) || abs(pitch) >= 20.0f) {
+    actionConsole = false;
+    stopConsoleMotion();
+    setActionConsoleState(false, false);
+    return;
+  }
+
+  wrobot.jump = 0;
+  const uint32_t now = millis();
+  if (consoleJumpActive && (!jump_pre_flag && !jump_flag)) consoleJumpActive = false;
+  if (takeConsoleStop() || (consoleJumpActive && now - consoleJumpStarted >= 3000)) {
+    stopConsoleMotion();
+    setActionConsoleState(true, false);
+    return;
+  }
+
+  ActionStep next;
+  if (takeConsoleStep(next)) {
+    if (next.jump && !consoleJumpSelected && !consoleJumpActive &&
+        abs(pitch) < 10.0f && abs(LQR_speed) < 0.5f) {
+      wrobot.jump = 1;
+      consoleJumpActive = true;
+      consoleJumpStarted = now;
+    }
+    consoleJumpSelected = next.jump != 0;
+    consoleStep = next;
+    consoleStepStarted = now;
+    consoleStepActive = true;
+    consolePoseSet = true;
+  }
+
+  const uint32_t elapsed = now - consoleStepStarted;
+  if (consoleStepActive && elapsed >= consoleStep.stepDuration + consoleStep.pauseDuration) {
+    consoleStepActive = false;
+    resetZeroPoint();
+  }
+
+  // Time out wheel motion independently of the Console's posture target.
+  const bool moving = consoleStepActive && elapsed < consoleStep.stepDuration && !consoleJumpActive;
+  wrobot.joyx = moving ? consoleStep.joyx : 0;
+  wrobot.joyy = moving ? consoleStep.joyy : 0;
+  if (consolePoseSet) {
+    wrobot.height = 50;
+    roll_adjust = consoleStep.roll_adjust;
+    leg_height_base = consoleStep.leg_height_base;
+  }
+  wrobot.acc0 = consoleStepActive && consoleStep.acc0 >= 0 ? consoleStep.acc0 : SERVO0_ACC;
+  wrobot.acc1 = consoleStepActive && consoleStep.acc1 >= 0 ? consoleStep.acc1 : SERVO1_ACC;
+  wrobot.speed0 = consoleStepActive && consoleStep.speed0 >= 0 ? consoleStep.speed0 : SERVO0_SPEED;
+  wrobot.speed1 = consoleStepActive && consoleStep.speed1 >= 0 ? consoleStep.speed1 : SERVO1_SPEED;
+  setActionConsoleState(true, consoleStepActive || consoleJumpActive);
+}
+
 void runActionSequence() {
   // 若未执行动作或动作指针为空，直接返回
   if (!isExecutingAction || currentAction == NULL) {

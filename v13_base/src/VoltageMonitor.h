@@ -19,5 +19,6 @@ extern esp_adc_cal_characteristics_t adc_chars;        // ADC校准参数
 // 电压检测相关函数声明（原代码中电压模块的函数）
 void adc_calibration_init();  // 电压检测初始化
 void bat_check();             // 电压检测逻辑
+extern float batteryVoltageV;
 
 #endif // VOLTAGE_MONITOR_H
