@@ -9,8 +9,8 @@
 #include <XboxSeriesXControllerESP32_asukiaaa.hpp>
 
 /************ 全局实体与状态变量 *************/
-//XboxSeriesXControllerESP32_asukiaaa::Core xboxController("d1:25:7f:f2:a8:12");//無蓋
-XboxSeriesXControllerESP32_asukiaaa::Core xboxController("91:46:a4:8a:c4:79");//有蓋
+XboxSeriesXControllerESP32_asukiaaa::Core xboxController("d1:25:7f:f2:a8:12");//無蓋
+//XboxSeriesXControllerESP32_asukiaaa::Core xboxController("91:46:a4:8a:c4:79");//有蓋
 XboxSeriesXHIDReportBuilder_asukiaaa::ReportBase repo;
 
 // 跟踪手柄连接状态（用于检测首次连接和断开）
@@ -122,7 +122,7 @@ void process_xbox_notif() {
   xboxController.onLoop();
   if (xboxController.isConnected() && !xboxController.isWaitingForFirstNotification()) {
     if(!wasConnected){ // 原来未链接，现在链接成功
-        XboxKeyVibration(100,1000);
+        XboxKeyVibration(30, 300);
         startLEDBlink(CRGB::Green, 50, 3);
         wasConnected = 1;
     }
