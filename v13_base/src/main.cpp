@@ -1255,17 +1255,6 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
     return;
   }
 
-    // 前后移动 右摇杆Y轴
-    int convertedJ2PotY = constrain(
-      map(remoteData.joyRVert, 0, 65535, 100, -100),  // 原始0~65535，目标100~-100
-      -100, 100
-    );
-    if(abs(convertedJ2PotY) > deadZone) {    // 前后运动 -100 到 100
-      wrobot.joyy = convertedJ2PotY;
-    }else{
-      wrobot.joyy = 0;
-    } 
-
       // 龙头模式
     if (remoteData.btnStart && !last_btnStart) {
       dragon_head_mode = !dragon_head_mode; // 切换模式
@@ -1276,8 +1265,19 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
       }
     }
 
+    // 前后移动：普通模式用左摇杆，龙头模式用右摇杆
+    int convertedDriveY = constrain(
+      map(dragon_head_mode ? remoteData.joyRVert : remoteData.joyLVert, 0, 65535, 100, -100),  // 原始0~65535，目标100~-100
+      -100, 100
+    );
+    if(abs(convertedDriveY) > deadZone) {    // 前后运动 -100 到 100
+      wrobot.joyy = convertedDriveY;
+    }else{
+      wrobot.joyy = 0;
+    } 
+
     // 左右转向 左摇杆X轴：先映射到-100~100，再按比例放大到-100~100
-    if(!dragon_head_mode){ // 双手控制模式
+    if(!dragon_head_mode){ // 普通模式
       convertedJ1PotX = constrain(
         map(remoteData.joyLHori, 0, 65535, -100, 100),  
         -100, 100
@@ -1311,9 +1311,9 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
 
    
     // 智能计算wrobot.height ，根据前后速度，
-    // convertedJ2PotY 范围-100到100，默认0，输出范围30（最矮）-50（最高）, 默认 50
+    // convertedDriveY 范围-100到100，默认0，输出范围30（最矮）-50（最高）, 默认 50
     // wrobot.height 0 最矮，50最高
-    wrobot.height = map( abs(convertedJ2PotY), 0, 100, 50, 30);
+    wrobot.height = map( abs(convertedDriveY), 0, 100, 50, 30);
     wrobot.height = constrain(wrobot.height, 30, 50);
     wrobot.height = lpf_height(wrobot.height);
 
@@ -1348,7 +1348,7 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
   if (trigRT_started && robot_enabled && !sitting_down && !stand_up_count &&
       !isExecutingAction && !obstacle_mode && !obstacle_enconter_count && !super_balance_mode && !is_falling && !jump_pre_flag &&
       !jump_flag && !wrobot.jump && abs(LQR_angle) < 10.0f && abs(LQR_speed) < 0.5f &&
-      abs(convertedJ2PotY) <= deadZone &&
+      abs(convertedDriveY) <= deadZone &&
       abs(dragon_head_mode ? convertedJ2PotX : convertedJ1PotX) <= deadZone) {
     consoleTriggerConsumed = true;
     actionConsole = true;
