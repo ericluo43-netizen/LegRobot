@@ -64,8 +64,8 @@ bool last_btnX = 0;
 bool last_btnY = 0;
 bool last_btnRS = 0;
 bool last_btnLS = 0;
-bool last_btnLB = 0;
 bool last_btnRB = 0;
+constexpr bool rbCanSit = true;  // false: RB only requests standing.
 bool last_btnDirRight = 0;
 bool last_btnDirLeft = 0;
 bool last_btnDirUp = 0;
@@ -383,6 +383,33 @@ void setup()
 
 static uint8_t monitorJumpEvents = 0;
 
+int16_t seatedGoal[2] = {0, 0};
+uint8_t pendingTorqueRelease = 0;
+uint32_t lastSeatCheckMs = 0;
+
+void releaseSeatedLegs() {
+  if (!pendingTorqueRelease) return;
+  const uint32_t now = millis();
+  if (now - lastSeatCheckMs < 100) return;
+  lastSeatCheckMs = now;
+
+  constexpr int seatToleranceTicks = 12;
+  for (int leg = 0; leg < 2; ++leg) {
+    if (!(pendingTorqueRelease & (1U << leg))) continue;
+    if (sms_sts.FeedBack(ID[leg]) < 0 || sms_sts.Error ||
+        sms_sts.ReadMove(-1) != 0 ||
+        abs(sms_sts.ReadPos(-1) - seatedGoal[leg]) > seatToleranceTicks) return;
+  }
+
+  for (int leg = 0; leg < 2; ++leg) {
+    const uint8_t bit = 1U << leg;
+    if ((pendingTorqueRelease & bit) && sms_sts.EnableTorque(ID[leg], 0) &&
+        !sms_sts.Error) {
+      pendingTorqueRelease &= ~bit;
+    }
+  }
+}
+
 void loop()
 {
  serialReceiveProcess(); // 调用串口接收函数（核心修改）
@@ -540,7 +567,12 @@ void loop()
       ACC[0] = ACC[1] = 150;
       Speed[0] = Speed[1] = 400;
       sms_sts.SyncWritePosEx(ID, 2, Position, Speed, ACC);
+      seatedGoal[0] = Position[0];
+      seatedGoal[1] = Position[1];
+      pendingTorqueRelease = 3;
+      lastSeatCheckMs = millis();
     }
+    releaseSeatedLegs();
    
   }
 
@@ -1046,39 +1078,39 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
   if (!remoteData.btnLS) consoleLsUsedWithRt = false;
   last_trigRT_pressed = trigRT_pressed;
   if (remoteData.trigRT == 0) consoleTriggerConsumed = false;
-  if (actionConsole && (trigRT_started || remoteData.btnLB)) {
+  const bool rbPressed = remoteData.btnRB && !last_btnRB;
+  last_btnRB = remoteData.btnRB;
+  const bool requestSit = robot_enabled && rbCanSit && rbPressed;
+  if (actionConsole && (trigRT_started || requestSit)) {
     if (trigRT_started) consoleTriggerConsumed = true;
     actionConsole = false;
     stopConsoleMotion();
     setActionConsoleState(false, false);
-    if (!remoteData.btnLB) return;
+    if (!requestSit) return;
   }
-  if (actionConsole || (consoleTriggerConsumed && !remoteData.btnLB)) return;
+  if (actionConsole || (consoleTriggerConsumed && !requestSit)) return;
+  if (isExecutingAction) return;
 
- // 正在执行动作组，忽略其他指令
-  if (isExecutingAction) {
-    return; 
-  }
-
-  // 坐下
-  if (remoteData.btnLB && !last_btnLB && robot_enabled) { 
+  if (requestSit) {
+    leg_height_base = original_leg_height_base;
+    roll_adjust = original_roll_adjust;
     robot_enabled = false;
-    sitting_down = 1; // 标记开始坐下动作保存当前的角度零点
-  }
-  // 第二次按坐下，让舵机失能
-  if (remoteData.btnLB && !last_btnLB && !robot_enabled) { 
-    sms_sts.EnableTorque(ID[0], 0);  // 第一个舵机失能 0 失能，1 使能
-    sms_sts.EnableTorque(ID[1], 0);  // 第二个舵机失能
-  }
-   last_btnLB = remoteData.btnLB;
-
-  // 起立
-  if (remoteData.btnRB && !robot_enabled) {
+    sitting_down = 1;
+    stand_up_count = 0;
+  } else if (!robot_enabled && rbPressed) {
+    pendingTorqueRelease = 0;
+    const bool leftEnabled = sms_sts.EnableTorque(ID[0], 1) && !sms_sts.Error;
+    const bool rightEnabled = sms_sts.EnableTorque(ID[1], 1) && !sms_sts.Error;
+    if (!leftEnabled || !rightEnabled) {
+      sitting_down = 1;  // Reissue the seated goal before another release attempt.
+      return;
+    }
+    leg_height_base = original_leg_height_base;
+    roll_adjust = original_roll_adjust;
     robot_enabled = true;
-    sitting_down = 0; // 清除坐下动作标记
-    stand_up_count ++; // 站立标志位
+    sitting_down = 0;
+    stand_up_count = 1;
   }
-   last_btnRB = remoteData.btnRB;
 
   // 修改后代码（保留摇杆指令，仅禁止起升/跳跃）
   if (!robot_enabled || sitting_down) {
