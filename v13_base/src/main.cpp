@@ -1,3 +1,4 @@
+#include "BalanceController.h"
 /* ---------------------------------
 Copyright (c) 2024 Mu Shibo
 Modify by Tommy 2025
@@ -19,7 +20,7 @@ Modify by Tommy 2025
 /************函数申明*************/
 
 // 平衡算法函数
-void lqr_balance_loop();
+bool lqr_balance_loop();
 void yaw_loop();
 void leg_loop();
 void jump_loop();
@@ -66,10 +67,6 @@ bool last_btnRS = 0;
 bool last_btnLS = 0;
 bool last_btnRB = 0;
 constexpr bool rbCanSit = true;  // false: RB only requests standing.
-bool last_btnDirRight = 0;
-bool last_btnDirLeft = 0;
-bool last_btnDirUp = 0;
-bool last_btnDirDown = 0;
 bool last_btnSelect = 0;
 bool last_btnStart = 0;
 bool last_btnShare = 0;
@@ -241,7 +238,8 @@ int high_servo_down_height = 0;
 float high_motor_target = -9.0f;
 
 // 超级平衡模式参数
-bool super_balance_mode = false; // 超级平衡模式
+BalanceController balance;
+constexpr bool super_balance_mode = false; // 超级平衡模式
 PIDController pid_super_balance(11.5, 0, 0, 100000, 8); // 适配joyy实际需求
 
 // 舵机中位校准
@@ -383,29 +381,77 @@ void setup()
 
 static uint8_t monitorJumpEvents = 0;
 
-int16_t seatedGoal[2] = {0, 0};
+// Manual targets survive temporary ownership by the Console and action sequencer.
+float manualHeightBase = original_leg_height_base;
+float manualRollOffset = original_roll_adjust;
+
+void applyManualPose() {
+  leg_height_base = manualHeightBase;
+  roll_adjust = manualRollOffset;
+}
+
+void resetManualPose() {
+  manualHeightBase = original_leg_height_base;
+  manualRollOffset = original_roll_adjust;
+  applyManualPose();
+}
+
+void updateDpadPose() {
+  static uint32_t previousMs = millis();
+  const uint32_t now = millis();
+  const uint32_t elapsedMs = now - previousMs;
+  previousMs = now;
+  if (!wasConnected || !robot_enabled || sitting_down || stand_up_count || is_falling ||
+      actionConsole || isExecutingAction || obstacle_mode || obstacle_enconter_count ||
+      jump_pre_flag || jump_flag || wrobot.jump) return;
+
+  const auto& pad = xboxController.xboxNotif;
+  const int heightDirection = int(pad.btnDirDown) - int(pad.btnDirUp);
+  const int rollDirection = int(pad.btnDirLeft) - int(pad.btnDirRight);
+  // Limit a single adjustment after a delayed loop or a Bluetooth transition.
+  const float seconds = min(elapsedMs, uint32_t(50)) * 0.001f;
+  manualHeightBase = constrain(manualHeightBase + heightDirection * 15.0f * seconds, 5.0f, 45.0f);
+  manualRollOffset = constrain(manualRollOffset + rollDirection * 40.0f * seconds, -60.0f, 60.0f);
+  applyManualPose();
+}
+
+// Snapshot the goal actually sent. Position[] is reused by other control paths.
+s16 seatedGoal[2];
 uint8_t pendingTorqueRelease = 0;
+ServoMonitorSample seatedServo[2] = {
+  {0, 0, -1, ServoReleaseStatus::Unknown},
+  {0, 0, -1, ServoReleaseStatus::Unknown}
+};
 uint32_t lastSeatCheckMs = 0;
 
 void releaseSeatedLegs() {
-  if (!pendingTorqueRelease) return;
   const uint32_t now = millis();
-  if (now - lastSeatCheckMs < 100) return;
+  const uint32_t intervalMs = pendingTorqueRelease ? 100 : 500;
+  if (now - lastSeatCheckMs < intervalMs) return;
   lastSeatCheckMs = now;
-
   constexpr int seatToleranceTicks = 12;
+  bool readyToRelease = true;
   for (int leg = 0; leg < 2; ++leg) {
-    if (!(pendingTorqueRelease & (1U << leg))) continue;
-    if (sms_sts.FeedBack(ID[leg]) < 0 || sms_sts.Error ||
-        sms_sts.ReadMove(-1) != 0 ||
-        abs(sms_sts.ReadPos(-1) - seatedGoal[leg]) > seatToleranceTicks) return;
+    auto& sample = seatedServo[leg];
+    sample.moving = -1;
+    if (sms_sts.FeedBack(ID[leg]) >= 0 && !sms_sts.Error) {
+      sample.position = sms_sts.ReadPos(-1);
+      sample.moving = sms_sts.ReadMove(-1);
+    }
+    if ((pendingTorqueRelease & (1U << leg)) &&
+        (sample.moving != 0 || abs(sample.position - seatedGoal[leg]) > seatToleranceTicks)) {
+      readyToRelease = false;
+    }
   }
-
+  if (!readyToRelease) return;
   for (int leg = 0; leg < 2; ++leg) {
     const uint8_t bit = 1U << leg;
-    if ((pendingTorqueRelease & bit) && sms_sts.EnableTorque(ID[leg], 0) &&
-        !sms_sts.Error) {
+    if (!(pendingTorqueRelease & bit)) continue;
+    if (sms_sts.EnableTorque(ID[leg], 0) && !sms_sts.Error) {
       pendingTorqueRelease &= ~bit;
+      seatedServo[leg].release = ServoReleaseStatus::Released;
+    } else {
+      seatedServo[leg].release = ServoReleaseStatus::WriteFailed;
     }
   }
 }
@@ -416,13 +462,14 @@ void loop()
 
   handleLEDBlink();       // 处理LED闪烁
   process_xbox_notif();   // 处理xbox手柄通知
+  updateDpadPose();
   updateXboxVibration();  // 手柄震动状态
   
   bat_check();            // 电压检测
   delayMicroseconds(1500);
   mpu6050.update();       // IMU数据更新
 
-  lqr_balance_loop();     // lqr自平衡控制
+  const bool normalBalanceSelected = lqr_balance_loop();
 
   yaw_loop();             // yaw轴转向控制
 
@@ -443,8 +490,15 @@ void loop()
   wrobot.joyx_last = wrobot.joyx;
   wrobot.joyy_last = wrobot.joyy;
 
-  motor1.target = (-0.5) * (LQR_u + YAW_output); // target正数小车向前，负数向后
-  motor2.target = (-0.5) * (LQR_u - YAW_output);
+  const bool spinEligible = robot_enabled && !sitting_down && !stand_up_count &&
+                            !is_falling && !jump_flag && !jump_pre_flag &&
+                            !wrobot.jump && !obstacle_mode && !obstacle_enconter_count &&
+                            !actionConsole && !isExecutingAction;
+  const float spin = balance.spinAssist(millis(), spinEligible, wrobot.joyy != 0,
+                                        wrobot.joyx != 0, LQR_angle - pitch_zeropoint,
+                                        LQR_gyro, LQR_speed, LQR_u);
+  motor1.target = (-0.5) * (LQR_u + YAW_output) - spin;
+  motor2.target = (-0.5) * (LQR_u - YAW_output) + spin;
   bool attitudeProtection = false;
 
   // fallRecoveryResetCounter作用：防止小车倒地后某个角度，陷入循环，motor.target一直=0
@@ -569,6 +623,9 @@ void loop()
       sms_sts.SyncWritePosEx(ID, 2, Position, Speed, ACC);
       seatedGoal[0] = Position[0];
       seatedGoal[1] = Position[1];
+      for (int leg = 0; leg < 2; ++leg) {
+        seatedServo[leg] = {seatedGoal[leg], 0, -1, ServoReleaseStatus::Waiting};
+      }
       pendingTorqueRelease = 3;
       lastSeatCheckMs = millis();
     }
@@ -584,22 +641,73 @@ void loop()
   motor1.move();
   motor2.move();
 
+  static bool wasIdleBalanceActive = false;
+  static bool statusLedActive = false;
+  static CRGB lastStatusColor = CRGB::Black;
+  const bool overturned = robot_enabled && !sitting_down &&
+    (LQR_angle > 35.0f || LQR_angle < -30.0f);
+  const bool normalBalanceActive = normalBalanceSelected && !attitudeProtection &&
+    !is_falling && !jump_flag && !jump_pre_flag && !obstacle_enconter_count &&
+    !left_jump_flag && !right_jump_flag && !forward_jump_flag && !back_jump_flag &&
+    !place_jump_flag && !actionConsole && !isExecutingAction;
+  const bool idleBalanceActive = !overturned && normalBalanceActive &&
+    wrobot.joyx == 0 && wrobot.joyy == 0;
+  if (idleBalanceActive && !wasIdleBalanceActive && wasConnected) {
+    XboxKeyVibration(30, 200);
+  }
+  wasIdleBalanceActive = idleBalanceActive;
+
+  CRGB statusColor = CRGB::Black;
+  if (overturned) {
+    statusColor = CRGB::Yellow;
+  } else if (normalBalanceActive) {
+    if (!idleBalanceActive) {
+      statusColor = CRGB::Red;
+    } else if (balance.settled) {
+      statusColor = CRGB::Blue;
+    } else {
+      const float targetPitch = pitch_zeropoint + balance.pitchOffset;
+      const uint32_t periodMs = targetPitch > 0.5f ? 1000 : targetPitch < -0.5f ? 250 : 0;
+      if (periodMs == 0 || millis() % periodMs < periodMs / 2) {
+        statusColor = CRGB::Green;
+      }
+    }
+  }
+  if (overturned || normalBalanceActive) {
+    isBlinking = false;
+    if (!statusLedActive || leds[0] != statusColor) {
+      setLEDColor(statusColor);
+    }
+    lastStatusColor = statusColor;
+    statusLedActive = true;
+  } else if (statusLedActive) {
+    if (!isBlinking && leds[0] == lastStatusColor) {
+      setLEDColor(dragon_head_mode ? CRGB::Purple : CRGB::Black);
+    }
+    statusLedActive = false;
+  }
+
   publishRobotMonitor({
     batteryVoltageV, LQR_angle, mpu6050.getAccZ(), LQR_speed,
     static_cast<int16_t>(Position[0]), static_cast<int16_t>(Position[1]),
     static_cast<int16_t>(jump_pre_flag), static_cast<int16_t>(jump_flag),
     xboxController.isConnected() && !xboxController.isWaitingForFirstNotification(),
-    robot_enabled, pitch_zeropoint, LQR_gyro, motor1.target, motor2.target,
+    robot_enabled, pitch_zeropoint + balance.pitchOffset, LQR_gyro, motor1.target, motor2.target,
     sitting_down != 0, stand_up_count != 0, attitudeProtection, is_falling,
     obstacle_mode, obstacle_enconter_count != 0, super_balance_mode,
-    isExecutingAction || consoleStepActive, mpu6050.getAngleX()
+    isExecutingAction || consoleStepActive, mpu6050.getAngleX(),
+    balance.mode, balance.requested, wrobot.joyy == 0, balance.releaseMs,
+    LQR_distance, balance.hasReference ? balance.reference : NAN,
+    0.0f, manualHeightBase, false, wrobot.joyx != 0,
+    sitting_down ? seatedServo[0] : ServoMonitorSample{Position[0], 0, -1, ServoReleaseStatus::Unknown},
+    sitting_down ? seatedServo[1] : ServoMonitorSample{Position[1], 0, -1, ServoReleaseStatus::Unknown}
   }, monitorJumpEvents);
   monitorJumpEvents = 0;
 
 } // loop()
 
 // lqr自平衡控制
-void lqr_balance_loop()
+bool lqr_balance_loop()
 {
   /*
   motor.target 负数小车向后，正数小车向前
@@ -655,14 +763,8 @@ void lqr_balance_loop()
     speed_target_coeff = 0.1;
   }
  
-  // 超级平衡模式 误差=实际角度 - 默认零点
-  if (super_balance_mode && !is_falling && robot_enabled && !sitting_down && !jump_flag ) {
-    float balance_joyy = pid_super_balance(LQR_angle -pitch_zeropoint);
-    balance_joyy = constrain(balance_joyy, -100.0f, 100.0f); 
-    wrobot.joyy = balance_joyy;
-  }
-
-  speed_control = pid_speed(LQR_speed - speed_target_coeff * lpf_joyy(wrobot.joyy));  // 最大8v
+  const float desiredSpeed = speed_target_coeff * lpf_joyy(wrobot.joyy);
+  speed_control = pid_speed(LQR_speed - desiredSpeed);
 
   // 检测轮子差速，判断轮子是否离地
   unsigned long current_time = millis();
@@ -698,6 +800,17 @@ void lqr_balance_loop()
     last_speed_record_time = current_time;  // 更新记录时间
   }
    
+  if (robot_enabled && !sitting_down && !stand_up_count && !is_falling &&
+      !jump_flag && !jump_pre_flag && !wrobot.jump && !obstacle_enconter_count &&
+      !obstacle_btn_down) {
+    LQR_u = balance.update(current_time, wrobot.joyy != 0, wrobot.joyx != 0,
+                           LQR_angle - pitch_zeropoint, LQR_gyro, LQR_distance, LQR_speed,
+                           desiredSpeed, leg_height_base, pid_pitch.P, pid_gyro.P,
+                           wrobot.height < 50 ? 0.8f : (wrobot.height < 64 ? 0.6f : 0.5f),
+                           pid_distance.P) + pitch_adjust;
+    return true;
+  }
+  balance.interrupt();
   // 重置位移零点和积分情形
   // 1.判断摇杆是否没有前后左右运动指令
   if ((wrobot.joyx_last != 0 && wrobot.joyx == 0) || (wrobot.joyy_last != 0 && wrobot.joyy == 0)) 
@@ -747,7 +860,7 @@ void lqr_balance_loop()
   }else{
     pid_speed.P = 0.5;
   }
-  
+  return false;
 }
 
 // 腿部动作控制（舵机）
@@ -849,8 +962,8 @@ void leg_loop()
   // id[0] 正面看右手，id[1] 正面看左手
   // 2047是舵机中间位置，8.4是系数，32是默认高度，最高80，最低32
   // const int LEG_HEIGHT_BASE   这值越小，机身越高，实测范围 0（最高），52（最低）
-  Position[0] = 2047  + 8.4 * (left_height - leg_height_base ) - leg_position_add;
-  Position[1] = 2047  - 8.4 * (right_height - leg_height_base ) - leg_position_add;
+  Position[0] = 2047  + 8.4 * (left_height - leg_height_base) - leg_position_add;
+  Position[1] = 2047  - 8.4 * (right_height - leg_height_base) - leg_position_add;
 
   // 舵机1：限制在 SERVO0_MIN（下限）~ SERVO0_MAX（上限），和原逻辑一致
   Position[0] = constrain(Position[0], SERVO0_MIN, SERVO0_MAX);
@@ -879,6 +992,8 @@ void jump_loop()
 
   if ((wrobot.jump == 1) && (jump_pre_flag == 0))
   {
+    consolePoseSet = false;
+    resetManualPose();
     jump_charge();
     monitorJumpEvents |= static_cast<uint8_t>(JumpEvent::Charge);
     jump_pre_flag =  1;
@@ -1035,6 +1150,7 @@ void yaw_loop()
 
 // 重置距离零点
 void resetZeroPoint() {
+  balance.interrupt();
   distance_zeropoint =  LQR_distance;
   pid_lqr_u.error_prev = 0;
   pid_super_balance.error_prev = 0.0f; // 重置积分项
@@ -1050,7 +1166,6 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
 //             String(xboxController.xboxNotif.btnX) + "," + // X键
 //             String(xboxController.xboxNotif.btnB) + "," + // B键
 //             String(xboxController.xboxNotif.btnA) + "," + // A键
-//             String(xboxController.xboxNotif.btnLB) + "," + // 左肩键
 //             String(xboxController.xboxNotif.btnRB) + "," + // 右肩键
 //             String(xboxController.xboxNotif.btnSelect) + "," + // 中间十字 左键 试图键
 //             String(xboxController.xboxNotif.btnStart) + "," + // 中间十字 右键 菜单键
@@ -1069,6 +1184,20 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
 //             String(xboxController.xboxNotif.trigLT) + "," + // 左扳机键 （松开- 按下 0 -1023）
 //             String(xboxController.xboxNotif.trigRT) ; // 右扳机键 （松开- 按下 0 -1023）
 //   Serial.println(str);
+
+  const bool canSelectBalance = robot_enabled || sitting_down;
+  if (canSelectBalance && remoteData.btnX && !last_btnX) balance.requested = 'X';
+  last_btnX = remoteData.btnX;
+  if (canSelectBalance && remoteData.btnY && !last_btnY) balance.requested = 'Y';
+  last_btnY = remoteData.btnY;
+  if (canSelectBalance && remoteData.btnB && !last_btnB) balance.requested = 'B';
+  last_btnB = remoteData.btnB;
+  if (canSelectBalance && remoteData.btnA && !last_btnA) balance.requested = 'A';
+  last_btnA = remoteData.btnA;
+  if (!robot_enabled && sitting_down && balance.requested != balance.mode) {
+    balance.mode = balance.requested;
+    balance.interrupt();
+  }
 
   const bool trigRT_pressed = remoteData.btnLS && remoteData.trigRT >= 128;
   const bool trigRT_started = trigRT_pressed && !last_trigRT_pressed;
@@ -1092,8 +1221,7 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
   if (isExecutingAction) return;
 
   if (requestSit) {
-    leg_height_base = original_leg_height_base;
-    roll_adjust = original_roll_adjust;
+    resetManualPose();
     robot_enabled = false;
     sitting_down = 1;
     stand_up_count = 0;
@@ -1105,8 +1233,7 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
       sitting_down = 1;  // Reissue the seated goal before another release attempt.
       return;
     }
-    leg_height_base = original_leg_height_base;
-    roll_adjust = original_roll_adjust;
+    resetManualPose();
     robot_enabled = true;
     sitting_down = 0;
     stand_up_count = 1;
@@ -1190,64 +1317,7 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
     wrobot.height = constrain(wrobot.height, 30, 50);
     wrobot.height = lpf_height(wrobot.height);
 
-    // // 右摇摆
-    if(remoteData.btnDirRight) { 
-      // roll_adjust += 0.20;
-
-      isExecutingAction = true;          // 标记开始执行动作
-      currentAction = &action_step_right; // 指定执行的动作
-      stepStartTime = millis();          // 记录第一步开始时间
-      currentStepIndex = 0;              // 从第一步开始
-
-    }
-    // 左摇摆
-    if(remoteData.btnDirLeft) { 
-      // roll_adjust -= 0.20;
-      isExecutingAction = true;          // 标记开始执行动作
-      currentAction = &action_step_left; // 指定执行的动作
-      stepStartTime = millis();          // 记录第一步开始时间
-      currentStepIndex = 0;              // 从第一步开始
-    }
-
-    // 前倾
-    // if(remoteData.btnDirRight) { 
-    //   pitch_adjust += 0.20;
-    // }
-    // 后仰
-    // if(remoteData.btnDirLeft) { 
-    //   pitch_adjust -= 0.20;
-    // }
-
-
-    // 抬升
-    if(remoteData.btnDirUp) { 
-      // leg_height_base -= 0.20;
-      // Serial.print("leg_height_base");
-      // Serial.println(leg_height_base);
-
-      isExecutingAction = true;          // 标记开始执行动作
-      currentAction = &action_step_up; // 指定执行的动作
-      stepStartTime = millis();          // 记录第一步开始时间
-      currentStepIndex = 0;              // 从第一步开始
-
-    }
-
-    // 下降
-    if(remoteData.btnDirDown) { 
-      // leg_height_base += 0.20;
-      // Serial.print("leg_height_base");
-      // Serial.println(leg_height_base);
-
-      isExecutingAction = true;          // 标记开始执行动作
-      currentAction = &action_step_down; // 指定执行的动作
-      stepStartTime = millis();          // 记录第一步开始时间
-      currentStepIndex = 0;              // 从第一步开始
-    }
-
-    // 还原
     if (restorePose) {
-      roll_adjust = original_roll_adjust; 
-      leg_height_base = original_leg_height_base;
       pitch_zeropoint = original_pitch_zeropoint;
       pitch_adjust = 0.0f;
     }
@@ -1273,33 +1343,7 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
   last_btnRS = remoteData.btnRS; 
 
 
-  // 向左跳跃
-  if (remoteData.btnX && !last_btnX  && robot_enabled) { 
-    wrobot.jump = 1;
-    left_jump_flag = 1;
-  }
-  last_btnX = remoteData.btnX; 
 
-  // 向右跳跃
-  if (remoteData.btnB && !last_btnB  && robot_enabled) { 
-    wrobot.jump = 1;
-    right_jump_flag = 1; // 跳跃
-  }
-  last_btnB = remoteData.btnB; 
-
-  // 向前跳跃
-  if (remoteData.btnY && !last_btnY  && robot_enabled) { 
-    wrobot.jump = 1;
-    forward_jump_flag = 1;
-  }
-  last_btnY = remoteData.btnY; 
-
-  // 向后跳跃
-  if (remoteData.btnA && !last_btnA  && robot_enabled) { 
-    wrobot.jump = 1;
-    back_jump_flag = 1;
-  }
-  last_btnA = remoteData.btnA; 
 
   if (trigRT_started && robot_enabled && !sitting_down && !stand_up_count &&
       !isExecutingAction && !obstacle_mode && !obstacle_enconter_count && !super_balance_mode && !is_falling && !jump_pre_flag &&
@@ -1347,20 +1391,6 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
   }
   last_btnShare = remoteData.btnShare; // 更新btnY的上一次状态
 
-  // 超级平衡模式切换
-  if (remoteData.btnSelect && !last_btnSelect) { 
-
-      pid_super_balance.error_prev = 0.0f;
-
-      super_balance_mode = !super_balance_mode;
-      if (super_balance_mode) {
-        setLEDColor(CRGB::Blue);
-        zaccel_threshold = super_zaccel_threshold;
-        resetZeroPoint(); // 重置位移零点，确保初始平衡
-      }else{
-        cancel_super_mode();
-      }
-  }
   last_btnSelect = remoteData.btnSelect;
 
 
@@ -1394,8 +1424,7 @@ void stopConsoleMotion() {
   }
   consoleJumpActive = false;
   wrobot.joyx = wrobot.joyy = wrobot.jump = 0;
-  roll_adjust = original_roll_adjust;
-  leg_height_base = original_leg_height_base;
+  applyManualPose();
   wrobot.acc0 = SERVO0_ACC;
   wrobot.acc1 = SERVO1_ACC;
   wrobot.speed0 = SERVO0_SPEED;
@@ -1499,8 +1528,7 @@ void runActionSequence() {
     wrobot.joyx = 0;
     wrobot.joyy = 0;
     wrobot.jump = 0;
-    roll_adjust = 0.0f;
-    leg_height_base = 20.0f;
+    applyManualPose();
     wrobot.acc0 = SERVO0_ACC;   // 恢复默认加速度
     wrobot.acc1 = SERVO1_ACC;
     wrobot.speed0 = SERVO0_SPEED; // 恢复默认速度
@@ -1537,7 +1565,6 @@ void runActionSequence() {
 
 // 退出超级平衡模式
 void cancel_super_mode(){
-  super_balance_mode = false;
   zaccel_threshold = normal_zaccel_threshold;
   setLEDColor(CRGB::Black);
   resetZeroPoint(); 

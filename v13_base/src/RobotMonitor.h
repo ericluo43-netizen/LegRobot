@@ -6,6 +6,17 @@ enum class JumpEvent : uint8_t {
   None = 0, Charge = 1, Extend = 2, Retract = 4, Complete = 8, Cancel = 16
 };
 
+enum class ServoReleaseStatus : uint8_t {
+  Unknown, Waiting, Released, WriteFailed
+};
+
+struct ServoMonitorSample {
+  int16_t target;
+  int16_t position;
+  int8_t moving; // -1 when feedback is unavailable
+  ServoReleaseStatus release;
+};
+
 struct RobotMonitorSample {
   float batteryV;
   float pitchDeg;
@@ -30,6 +41,13 @@ struct RobotMonitorSample {
   bool superBalance;
   bool actionActive;
   float rollDeg;
+  char mode, requested;
+  bool driveCentered;
+  uint32_t releaseMs;
+  float wheelAngle, positionReference;
+  float assistOffset, manualBase;
+  bool assistRaising, turning;
+  ServoMonitorSample leftServo, rightServo;
 };
 
 void startRobotMonitor();

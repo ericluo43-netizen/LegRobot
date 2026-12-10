@@ -40,11 +40,18 @@ static const char robotMonitorPage[] PROGMEM = R"MONITOR(
   <fieldset id="stepFields" disabled aria-label="動作參數"></fieldset>
   <p>舵機 1 / 2 目標 <output id="consoleLegs">—</output>　實測側傾 <output id="consoleRoll">—</output>　<button id="stopStep" disabled>停止動作</button> <button id="resetStep" disabled>Reset（恢復預設）</button></p>
   <h2>平衡與輪馬達</h2>
+  <button id="downloadBalance" disabled>下載最近 3000 筆遙測 CSV</button>
   <dl>
-    <div><dt>俯仰零點</dt><dd id="pitchTargetDeg">—</dd></div>
+    <div><dt>目標俯仰角</dt><dd id="pitchTargetDeg">—</dd></div>
     <div><dt>俯仰角速度</dt><dd id="pitchRateDegPerSec">—</dd></div>
     <div><dt>輪馬達 1 目標</dt><dd id="motor1TargetV">—</dd></div>
     <div><dt>輪馬達 2 目標</dt><dd id="motor2TargetV">—</dd></div>
+  </dl>
+  <h2>腿部舵機</h2>
+  <p>坐下模式更新位置與移動回饋。「關閉指令成功」表示寫入成功。</p>
+  <dl>
+    <div><dt>舵機 1（左腿）</dt><dd id="servo1">—</dd></div>
+    <div><dt>舵機 2（右腿）</dt><dd id="servo2">—</dd></div>
   </dl>
   <h2>即時控制狀態</h2>
   <dl>
@@ -53,9 +60,22 @@ static const char robotMonitorPage[] PROGMEM = R"MONITOR(
     <div><dt>下墜收腿</dt><dd id="fallDetected">—</dd></div>
     <div><dt>跳躍</dt><dd id="liveJump">—</dd></div>
     <div><dt>越障</dt><dd id="obstacleState">—</dd></div>
-    <div><dt>超級平衡模式</dt><dd id="superBalance">—</dd></div>
+    <div><dt>平衡模式</dt><dd id="balanceMode">—</dd></div>
+    <div><dt>等待切換</dt><dd id="pendingMode">—</dd></div>
+    <div><dt>前後指令</dt><dd id="driveCentered">—</dd></div>
+    <div><dt>最近回中時間（開機後）</dt><dd id="releaseMs">—</dd></div>
+    <div><dt>累積輪角</dt><dd id="wheelAngleRad">—</dd></div>
+    <div><dt>額外伸腿量</dt><dd id="assistOffset">—</dd></div>
+    <div><dt>手動腿高基準</dt><dd id="manualBase">—</dd></div>
+    <div><dt>位置參考</dt><dd id="referenceRad">—</dd></div>
     <div><dt>預設動作</dt><dd id="actionActive">—</dd></div>
   </dl>
+  <h2>非跳躍平衡追蹤</h2>
+  <p id="balanceTraceState">等待平衡讀值</p>
+  <div id="balancePlots" hidden>
+    <canvas id="balancePitch" aria-label="平衡實測與目標俯仰角"></canvas>
+    <canvas id="balanceAccel" aria-label="平衡 Z 軸加速度"></canvas>
+  </div>
   <h2>最近一次跳躍</h2>
   <p id="jumpState">等待跳躍紀錄</p>
   <a id="download" href="/api/jump.csv?download=1" hidden>下載 CSV</a>
@@ -170,16 +190,32 @@ static const char robotMonitorPage[] PROGMEM = R"MONITOR(
   }
   pollConsole();
   const units = {
-    batteryV: 'V', pitchDeg: '°', accelZ: 'g', wheelRadPerSec: 'rad/s',
+    assistOffset: '', manualBase: '', wheelAngleRad: 'rad', referenceRad: 'rad', batteryV: 'V', pitchDeg: '°', accelZ: 'g', wheelRadPerSec: 'rad/s',
     pitchTargetDeg: '°', pitchRateDegPerSec: '°/s', motor1TargetV: 'V', motor2TargetV: 'V'
   };
   const eventNames = [[1, '蓄能'], [2, '伸腿命令'], [4, '收腿命令'], [8, '控制流程結束'],
     [16, '姿態超限取消'], [32, '紀錄逾時或達容量上限']];
+  const balanceRows = [];
+  const balanceFields = ['stampMs', 'balanceMode', 'pendingMode', 'assistOffset', 'manualBase', 'assistRaising', 'turning', 'driveCentered', 'releaseMs',
+    'wheelAngleRad', 'referenceRad', 'wheelRadPerSec', 'pitchDeg', 'pitchTargetDeg',
+    'accelZ', 'chargeCount', 'jumpCount', 'pitchRateDegPerSec', 'motor1TargetV', 'motor2TargetV', 'fallDetected', 'attitudeProtection',
+    'servo1Target', 'servo1Position', 'servo1Moving', 'servo1Release',
+    'servo2Target', 'servo2Position', 'servo2Moving', 'servo2Release'];
+  const servoReleaseLabels = ['—', '等待到位', '關閉指令成功', '關閉指令失敗，等待重試'];
+  byId('downloadBalance').onclick = () => {
+    const csv = [balanceFields.join(','), ...balanceRows].join('\r\n');
+    const url = URL.createObjectURL(new Blob([csv], {type: 'text/csv'}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'balance.csv';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
   let shownJump = 0;
   let rows = [];
   let loadingJump = false;
 
-  function plot(id, title, series) {
+  function plot(id, title, series, samples = rows, timeUnit = 'ms') {
     const canvas = byId(id);
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
@@ -188,22 +224,23 @@ static const char robotMonitorPage[] PROGMEM = R"MONITOR(
     canvas.height = height * ratio;
     const ctx = canvas.getContext('2d');
     ctx.scale(ratio, ratio);
-    const values = series.flatMap(([column]) => rows.map(row => row[column])).filter(Number.isFinite);
+    const values = series.flatMap(([column]) => samples.map(row => row[column])).filter(Number.isFinite);
     const min = values.length ? Math.min(...values) : 0;
     const max = values.length ? Math.max(...values) : 0;
-    const elapsed = rows.at(-1)[0];
-    const x = time => 45 + time / (elapsed || 1) * (width - 60);
+    const start = samples[0][0];
+    const elapsed = samples.at(-1)[0] - start;
+    const x = time => 45 + (time - start) / (elapsed || 1) * (width - 60);
     const y = value => height - 28 - (value - min) / (max - min || 1) * (height - 66);
     ctx.font = '12px system-ui';
     ctx.fillStyle = '#e8edf1';
     ctx.fillText(title, 10, 17);
     ctx.fillText(max.toFixed(1), 6, 36);
     ctx.fillText(min.toFixed(1), 6, height - 28);
-    ctx.fillText('0 ms', 45, height - 9);
-    const endLabel = elapsed + ' ms';
+    ctx.fillText('0 ' + timeUnit, 45, height - 9);
+    const endLabel = (timeUnit === 's' ? (elapsed / 1000).toFixed(1) : elapsed) + ' ' + timeUnit;
     ctx.fillText(endLabel, width - ctx.measureText(endLabel).width - 12, height - 9);
     ctx.strokeStyle = '#536571';
-    for (const row of rows) {
+    for (const row of samples) {
       if (!row[8]) continue;
       ctx.beginPath();
       ctx.moveTo(x(row[0]), 27);
@@ -214,15 +251,15 @@ static const char robotMonitorPage[] PROGMEM = R"MONITOR(
       ctx.fillStyle = ctx.strokeStyle = color;
       ctx.beginPath();
       let started = false;
-      for (const row of rows) {
+      for (const row of samples) {
         if (!Number.isFinite(row[column])) { started = false; continue; }
         if (started) ctx.lineTo(x(row[0]), y(row[column]));
         else ctx.moveTo(x(row[0]), y(row[column]));
         started = true;
       }
       ctx.stroke();
-      if (rows.length === 1 && Number.isFinite(rows[0][column])) {
-        ctx.fillRect(x(0) - 2, y(rows[0][column]) - 2, 4, 4);
+      if (samples.length === 1 && Number.isFinite(samples[0][column])) {
+        ctx.fillRect(x(start) - 2, y(samples[0][column]) - 2, 4, 4);
       }
     }
   }
@@ -234,7 +271,38 @@ static const char robotMonitorPage[] PROGMEM = R"MONITOR(
     plot('speed', '合成輪速 (rad/s)', [[3, '#82dfd2']]);
     plot('legs', '舵機目標位置（左：青色　右：橙色）', [[4, '#82dfd2'], [5, '#ffb87e']]);
   }
-  window.addEventListener('resize', draw);
+  const balanceWindowSeconds = 180;
+  const balanceTrace = [];
+  let breakTrace = false;
+  let previousJump;
+  function drawBalance() {
+    if (!balanceTrace.length) return;
+    plot('balancePitch', '俯仰角 (°)　實測：青色　目標：橙色',
+      [[1, '#82dfd2'], [2, '#ffb87e']], balanceTrace, 's');
+    plot('balanceAccel', 'Z 軸加速度 (g)', [[3, '#82dfd2']], balanceTrace, 's');
+  }
+
+  function trackBalance(status) {
+    const stamp = status.stampMs;
+    if (balanceTrace.length && stamp < balanceTrace.at(-1)[0]) balanceTrace.length = 0;
+    if (previousJump !== undefined && previousJump !== status.lastJumpId) breakTrace = true;
+    previousJump = status.lastJumpId;
+    if (status.chargeCount || status.jumpCount || !status.robotEnabled || status.seated) {
+      breakTrace = true;
+      byId('balanceTraceState').textContent = '追蹤暫停，保留上一段曲線';
+      return;
+    }
+    const last = balanceTrace.at(-1);
+    if (last && last[0] === stamp) return;
+    if (last && (breakTrace || stamp - last[0] > 1000)) balanceTrace.push([stamp, null, null, null]);
+    breakTrace = false;
+    balanceTrace.push([stamp, status.pitchDeg, status.pitchTargetDeg, status.accelZ]);
+    while (stamp - balanceTrace[0][0] > balanceWindowSeconds * 1000) balanceTrace.shift();
+    byId('balancePlots').hidden = false;
+    byId('balanceTraceState').textContent = '最近 ' + balanceWindowSeconds + ' s · 模式 ' + status.balanceMode;
+    drawBalance();
+  }
+  window.addEventListener('resize', () => { draw(); drawBalance(); });
 
   async function readJump() {
     loadingJump = true;
@@ -277,6 +345,15 @@ static const char robotMonitorPage[] PROGMEM = R"MONITOR(
       }
       byId('controllerReady').textContent = status.controllerReady ? '已連線' : '未就緒';
       byId('robotEnabled').textContent = status.robotEnabled ? '已啟用' : '未啟用';
+      for (const id of ['servo1', 'servo2']) {
+        const moving = status[id + 'Moving'];
+        const motion = moving == null ? (status.seated ? '讀不到移動回饋' : '—')
+          : moving ? '移動中' : '已停止';
+        const release = servoReleaseLabels[status[id + 'Release']] ?? '—';
+        byId(id).textContent = '目標 ' + (status[id + 'Target'] ?? '—')
+          + ' ／ 實測 ' + (status[id + 'Position'] ?? '—') + ' 刻度'
+          + ' ／ ' + motion + ' ／ 扭力：' + release;
+      }
       byId('postureState').textContent = status.seated ? '坐下模式'
         : status.standingUp ? '起立中' : '—';
       byId('attitudeProtection').textContent = status.attitudeProtection ? '已觸發' : '未觸發';
@@ -285,10 +362,19 @@ static const char robotMonitorPage[] PROGMEM = R"MONITOR(
         : status.chargeCount > 0 ? '蓄能中（' + status.chargeCount + '）' : '待命';
       byId('obstacleState').textContent = status.obstacleActive ? '執行中'
         : status.obstacleArmed ? '已啟用，待觸發' : '未啟用';
-      byId('superBalance').textContent = status.superBalance ? '已啟用' : '未啟用';
+      trackBalance(status);
+      balanceRows.push(balanceFields.map(key => status[key] ?? '').join(','));
+      if (balanceRows.length > 3000) balanceRows.shift();
+      byId('downloadBalance').disabled = false;
+      byId('balanceMode').textContent = status.balanceMode;
+      byId('pendingMode').textContent = status.pendingMode || '—';
+      byId('driveCentered').textContent = status.driveCentered ? '回中' : '移動';
+      byId('releaseMs').textContent = status.releaseMs ? status.releaseMs + ' ms' : '—';
       byId('actionActive').textContent = status.actionActive ? '執行中' : '待命';
       if (status.lastJumpId && status.lastJumpId !== shownJump && !loadingJump) readJump();
     } catch {
+      breakTrace = true;
+      byId('balanceTraceState').textContent = '連線中斷，保留上一段曲線';
       byId('linkState').textContent = '資料已過期 · 顯示最後收到的數值';
     } finally {
       setTimeout(poll, 200);
