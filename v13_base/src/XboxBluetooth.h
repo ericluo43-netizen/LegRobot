@@ -119,7 +119,17 @@ void XboxtrigRTVibration( unsigned long duration = 300) {
 }
 
 void process_xbox_notif() {
-  xboxController.onLoop();
+  constexpr unsigned long scanWindowMs = 30UL * 1000;
+  static bool scanWindowClosed = false;
+  if (!scanWindowClosed && millis() < scanWindowMs) {
+    xboxController.onLoop();
+  } else if (!scanWindowClosed) {
+    auto* scan = NimBLEDevice::getScan();
+    if (!scan->isScanning() || scan->stop()) {
+      scanWindowClosed = true;
+      Serial.println("Xbox BLE: boot scan window closed");
+    }
+  }
   if (xboxController.isConnected() && !xboxController.isWaitingForFirstNotification()) {
     if(!wasConnected){ // 原来未链接，现在链接成功
         XboxKeyVibration(30, 300);
