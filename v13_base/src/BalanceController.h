@@ -9,10 +9,17 @@ struct BalanceController {
   bool driveCentered = true;
   float reference = 0;
   float pitchOffset = 0;
+  float pitchControl = 0;
+  float rateControl = 0;
+  float speedControl = 0;
+  float positionControl = 0;
   uint32_t releaseMs = 0;
   uint32_t quietSince = 0;
   bool timingQuiet = false;
   bool settled = false;
+  bool pitchWithinLimit = true;
+  bool rateWithinLimit = true;
+  bool speedWithinLimit = true;
   float spinOutput = 0;
   uint32_t driftSince = 0;
   int driftDirection = 0;
@@ -26,7 +33,9 @@ struct BalanceController {
     hasReference = false;
     timingQuiet = false;
     settled = false;
+    pitchWithinLimit = rateWithinLimit = speedWithinLimit = true;
     pitchOffset = 0;
+    pitchControl = rateControl = speedControl = positionControl = 0;
     spinOutput = 0;
     driftDirection = 0;
   }
@@ -62,8 +71,11 @@ struct BalanceController {
     const bool released = !drive && !driveCentered;
     driveCentered = !drive;
     if (released) releaseMs = now;
-    const bool quiet = !drive && !turning && fabsf(speed) < 0.5f &&
-                       fabsf(rate) < 10 && fabsf(angle) < 6;
+    speedWithinLimit = fabsf(speed) < 0.5f;
+    rateWithinLimit = fabsf(rate) < 10;
+    pitchWithinLimit = fabsf(angle) < 6;
+    const bool quiet = !drive && !turning && speedWithinLimit &&
+                       rateWithinLimit && pitchWithinLimit;
     if (quiet && !timingQuiet) quietSince = now;
     timingQuiet = quiet;
     settled = quiet && now - quietSince >= 200;
@@ -84,6 +96,7 @@ struct BalanceController {
     }
 
     const float positionTerm = hasReference ? bounded(positionGain * (wheel - reference), 4) : 0;
+    positionControl = positionTerm;
     const float speedError = speed - (drive ? desiredSpeed : 0);
     pitchOffset = 0;
     float translation = 0;
@@ -97,11 +110,14 @@ struct BalanceController {
     } else {
       translation = bounded(speedGain * speedError, 8) + positionTerm;
     }
+    speedControl = bounded(speedGain * speedError, 8);
     const float pitchError = angle - pitchOffset;
     float pitchOutput = bounded(pitchGain * pitchError, 8);
     if (!drive && !turning && fabsf(pitchError) >= 12.0f) {
       pitchOutput *= 0.5f;
     }
-    return pitchOutput + bounded(rateGain * rate, 8) + translation;
+    pitchControl = pitchOutput;
+    rateControl = bounded(rateGain * rate, 8);
+    return pitchControl + rateControl + translation;
   }
 };
