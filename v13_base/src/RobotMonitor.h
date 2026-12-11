@@ -48,6 +48,11 @@ struct RobotMonitorSample {
   float assistOffset, manualBase;
   bool assistRaising, turning;
   ServoMonitorSample leftServo, rightServo;
+  float motor1AngleRad, motor2AngleRad;
+  float motor1RadPerSec, motor2RadPerSec;
+  bool pitchWithinLimit, rateWithinLimit, speedWithinLimit;
+  float pitchControl, rateControl, speedControl, positionControl;
+  float balanceOutput, yawOutput, desiredWheelSpeed;
 };
 
 void startRobotMonitor();

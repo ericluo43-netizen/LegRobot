@@ -68,7 +68,8 @@ void sendStatus(WebServer& server) {
     return;
   }
   char battery[32], pitch[32], accel[32], speed[32];
-  char pitchTarget[32], pitchRate[32], motor1[32], motor2[32], wheel[32], reference[32], body[1536];
+  char pitchTarget[32], pitchRate[32], motor1[32], motor2[32], wheel[32], reference[32], body[1792];
+  char motor1Angle[32], motor2Angle[32], motor1Speed[32], motor2Speed[32];
   char leftPosition[32], rightPosition[32];
   char pending[] = "\"X\"";
   pending[1] = sample.requested;
@@ -77,11 +78,15 @@ void sendStatus(WebServer& server) {
            "\"accelZ\":%s,\"wheelRadPerSec\":%s,\"controllerReady\":%s,"
            "\"robotEnabled\":%s,\"chargeCount\":%d,\"jumpCount\":%d,\"lastJumpId\":%lu,"
            "\"pitchTargetDeg\":%s,\"pitchRateDegPerSec\":%s,\"motor1TargetV\":%s,\"motor2TargetV\":%s,"
+           "\"pitchControl\":%.3f,\"rateControl\":%.3f,\"speedControl\":%.3f,\"positionControl\":%.3f,"
+           "\"balanceOutput\":%.3f,\"yawOutput\":%.3f,\"desiredWheelSpeed\":%.3f,"
+           "\"motor1AngleRad\":%s,\"motor2AngleRad\":%s,\"motor1RadPerSec\":%s,\"motor2RadPerSec\":%s,"
            "\"seated\":%s,\"standingUp\":%s,\"attitudeProtection\":%s,\"fallDetected\":%s,"
            "\"obstacleArmed\":%s,\"obstacleActive\":%s,\"superBalance\":%s,\"actionActive\":%s,\"balanceMode\":\"%c\",\"pendingMode\":%s,"
            "\"assistOffset\":%.2f,\"manualBase\":%.2f,\"assistRaising\":%s,\"turning\":%s,\"driveCentered\":%s,\"releaseMs\":%lu,\"wheelAngleRad\":%s,\"referenceRad\":%s,"
            "\"servo1Target\":%d,\"servo1Position\":%s,\"servo1Moving\":%s,\"servo1Release\":%u,"
-           "\"servo2Target\":%d,\"servo2Position\":%s,\"servo2Moving\":%s,\"servo2Release\":%u}",
+           "\"servo2Target\":%d,\"servo2Position\":%s,\"servo2Moving\":%s,\"servo2Release\":%u,"
+           "\"pitchWithinLimit\":%s,\"rateWithinLimit\":%s,\"speedWithinLimit\":%s}",
            static_cast<unsigned long>(stamp), static_cast<unsigned long>(millis() - stamp),
            jsonNumber(sample.batteryV, battery), jsonNumber(sample.pitchDeg, pitch),
            jsonNumber(sample.accelZ, accel), jsonNumber(sample.wheelRadPerSec, speed),
@@ -89,6 +94,10 @@ void sendStatus(WebServer& server) {
            sample.chargeCount, sample.jumpCount, static_cast<unsigned long>(jumpId),
            jsonNumber(sample.pitchTargetDeg, pitchTarget), jsonNumber(sample.pitchRateDegPerSec, pitchRate),
            jsonNumber(sample.motor1TargetV, motor1), jsonNumber(sample.motor2TargetV, motor2),
+           sample.pitchControl, sample.rateControl, sample.speedControl, sample.positionControl,
+           sample.balanceOutput, sample.yawOutput, sample.desiredWheelSpeed,
+           jsonNumber(sample.motor1AngleRad, motor1Angle), jsonNumber(sample.motor2AngleRad, motor2Angle),
+           jsonNumber(sample.motor1RadPerSec, motor1Speed), jsonNumber(sample.motor2RadPerSec, motor2Speed),
            sample.seated ? "true" : "false", sample.standingUp ? "true" : "false",
            sample.attitudeProtection ? "true" : "false", sample.fallDetected ? "true" : "false",
            sample.obstacleArmed ? "true" : "false", sample.obstacleActive ? "true" : "false",
@@ -104,7 +113,10 @@ void sendStatus(WebServer& server) {
            sample.rightServo.target,
            jsonNumber(sample.rightServo.moving < 0 ? NAN : sample.rightServo.position, rightPosition),
            sample.rightServo.moving < 0 ? "null" : sample.rightServo.moving ? "true" : "false",
-           static_cast<unsigned>(sample.rightServo.release));
+           static_cast<unsigned>(sample.rightServo.release),
+           sample.pitchWithinLimit ? "true" : "false",
+           sample.rateWithinLimit ? "true" : "false",
+           sample.speedWithinLimit ? "true" : "false");
   server.send(200, "application/json", body);
 }
 
