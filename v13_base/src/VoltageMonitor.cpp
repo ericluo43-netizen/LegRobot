@@ -1,5 +1,4 @@
 #include "VoltageMonitor.h"
-#include "RGBController.h"
 
 // 初始化电压检测相关全局变量（与头文件声明对应）
 uint16_t bat_check_num = 0;
@@ -44,7 +43,6 @@ void bat_check()
     }else{
       digitalWrite(LED_BAT, LOW);
 
-      startLEDBlink(CRGB::Red, 200, 5); // rgb 红灯闪烁
     }
     bat_check_num = 0;
   }

@@ -817,10 +817,10 @@ void loop()
   static bool wasIdleBalanceActive = false;
   static bool statusLedActive = false;
   static CRGB lastStatusColor = CRGB::Black;
-  const bool overturned = robot_enabled && !sitting_down &&
-    (LQR_angle > 35.0f || LQR_angle < -30.0f);
+  const bool overturned = fallRecoveryLocked() || (robot_enabled && !sitting_down &&
+    (LQR_angle > 35.0f || LQR_angle < -30.0f));
   const bool normalBalanceActive = normalBalanceSelected && !attitudeProtection &&
-    !is_falling && !jump_flag && !jump_pre_flag && !obstacle_enconter_count &&
+    !fallRecoveryLocked() && !is_falling && !jump_flag && !jump_pre_flag && !obstacle_enconter_count &&
     !left_jump_flag && !right_jump_flag && !forward_jump_flag && !back_jump_flag &&
     !place_jump_flag && !actionConsole && !isExecutingAction;
   const bool idleBalanceActive = !overturned && normalBalanceActive &&
@@ -831,7 +831,13 @@ void loop()
   wasIdleBalanceActive = idleBalanceActive;
 
   CRGB statusColor = CRGB::Black;
-  if (overturned) {
+  if (fallRecoveryLocked()) {
+    statusColor = CRGB::Yellow;
+  } else if (!robot_enabled || sitting_down) {
+    statusColor = CRGB::Blue;
+  } else if (stand_up_count) {
+    statusColor = CRGB::Blue;
+  } else if (overturned) {
     statusColor = CRGB::Yellow;
   } else if (normalBalanceActive) {
     if (!idleBalanceActive) {
@@ -846,18 +852,49 @@ void loop()
       }
     }
   }
-  if (overturned || normalBalanceActive) {
-    isBlinking = false;
-    if (!statusLedActive || leds[0] != statusColor) {
-      setLEDColor(statusColor);
+  CRGB secondLedColor = CRGB::Black;
+  static bool batteryLedOn = false;
+  static uint32_t batteryLedToggleMs = 0;
+  const bool lowBattery = isfinite(batteryVoltageV) && batteryVoltageV < 7.8f;
+  if (!robot_enabled || sitting_down) {
+    batteryLedOn = false;
+    secondLedColor = CRGB::Blue;
+  } else if (lowBattery) {
+    if (millis() - batteryLedToggleMs >= 200) {
+      batteryLedToggleMs = millis();
+      batteryLedOn = !batteryLedOn;
     }
+    secondLedColor = batteryLedOn ? CRGB::Red : CRGB::Black;
+  }
+
+  if (fallRecoveryPhase == FallRecoveryPhase::Attempting) {
+    statusLedActive = false;
+    const uint32_t blinkPeriodMs = 160;
+    const CRGB phaseColor = millis() % blinkPeriodMs < blinkPeriodMs / 2
+      ? CRGB::Yellow : CRGB::Black;
+    const bool changed = leds[0] != phaseColor || leds[1] != secondLedColor;
+    leds[0] = phaseColor;
+    leds[1] = secondLedColor;
+    if (changed) FastLED.show();
+  } else if (fallRecoveryLocked() || !robot_enabled || sitting_down || stand_up_count || normalBalanceActive) {
+    isBlinking = false;
+    const bool changed = !statusLedActive || leds[0] != statusColor || leds[1] != secondLedColor;
+    leds[0] = statusColor;
+    leds[1] = secondLedColor;
+    if (changed) FastLED.show();
     lastStatusColor = statusColor;
     statusLedActive = true;
   } else if (statusLedActive) {
     if (!isBlinking && leds[0] == lastStatusColor) {
-      setLEDColor(CRGB::Black);
+      leds[0] = CRGB::Black;
+      leds[1] = secondLedColor;
+      FastLED.show();
     }
     statusLedActive = false;
+  }
+  if (leds[1] != secondLedColor) {
+    leds[1] = secondLedColor;
+    FastLED.show();
   }
 
   publishRobotMonitor({
