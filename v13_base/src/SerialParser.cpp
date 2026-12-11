@@ -40,9 +40,6 @@ void parseSingleParam(char* cmd) {
   } else if (strcmp(param_name, "zaccel_threshold") == 0) {
     zaccel_threshold = param_val;
 
-  } else if (strcmp(param_name, "dragon_joyx_factor") == 0) {
-    dragon_joyx_factor = param_val;
-
   // } else if (strcmp(param_name, "go_shrink_v") == 0) {
   //   go_shrink_v = param_val;
   // } else if (strcmp(param_name, "servo_up_height") == 0) {
