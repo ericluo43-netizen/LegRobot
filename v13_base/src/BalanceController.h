@@ -98,19 +98,32 @@ struct BalanceController {
     const float positionTerm = hasReference ? bounded(positionGain * (wheel - reference), 4) : 0;
     positionControl = positionTerm;
     const float speedError = speed - (drive ? desiredSpeed : 0);
+    float stopCorrectionScale = 1.0f;
+    float stopCorrectionMax = 1.0f;
+    switch (mode) {
+      case 'Y': stopCorrectionMax = 1.05f; break;
+      case 'A': stopCorrectionMax = 1.06f; break;
+      case 'B': stopCorrectionMax = 1.07f; break;
+      default: break;
+    }
+    if (!drive && !turning && !speedWithinLimit && stopCorrectionMax > 1.0f) {
+      const float speedProgress = fmaxf(0, fminf((fabsf(speed) - 0.5f) / 14.5f, 1));
+      stopCorrectionScale = 1.03f + (stopCorrectionMax - 1.03f) * speedProgress;
+    }
+    const float correctedSpeedError = speedError * stopCorrectionScale;
     pitchOffset = 0;
     float translation = 0;
     if (mode == 'Y' || mode == 'A') {
       // Positive wheel speed with neutral stick calls for a backward lean.
-      pitchOffset = bounded(-0.7f * speedError - positionTerm, 6);
+      pitchOffset = bounded(-0.7f * correctedSpeedError - positionTerm, 6);
       if (mode == 'A') {
         const float extension = fmaxf(0, fminf((45 - heightBase) / 40, 1));
         pitchGain *= 1 + 0.15f * extension;
       }
     } else {
-      translation = bounded(speedGain * speedError, 8) + positionTerm;
+      translation = bounded(speedGain * correctedSpeedError, 8) + positionTerm;
     }
-    speedControl = bounded(speedGain * speedError, 8);
+    speedControl = bounded(speedGain * correctedSpeedError, 8);
     const float pitchError = angle - pitchOffset;
     float pitchOutput = bounded(pitchGain * pitchError, 8);
     if (!drive && !turning && fabsf(pitchError) >= 12.0f) {
