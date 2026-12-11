@@ -174,6 +174,7 @@ float gyro_control = 0;
 float speed_control = 0;
 float distance_control = 0;
 float LQR_u = 0;
+float desired_wheel_speed = 0;
 float pitch_zeropoint = 2;  // 2 设定默认俯仰角度，向前到正，向后倒负
 float original_pitch_zeropoint = pitch_zeropoint; // 保存原始的角度零点
 float distance_zeropoint =  0.5f; // 轮部位移零点偏置
@@ -265,13 +266,9 @@ unsigned long pauseStartTime = 0;
 int currentStepIndex = 0;
 RobotAction* currentAction = NULL;
 
-//  龙头模式
-bool dragon_head_mode = false; // 龙头模式标志
-float dragon_joyx_factor = 1.0f;
+// 搖桿輸入映射（一般模式：左搖桿控制移動）
 int convertedJ1PotX;
-int convertedJ2PotX;
 int last_convertedJ1PotX;
-int last_convertedJ2PotX;
 
 typedef struct
 {
@@ -422,7 +419,28 @@ ServoMonitorSample seatedServo[2] = {
   {0, 0, -1, ServoReleaseStatus::Unknown},
   {0, 0, -1, ServoReleaseStatus::Unknown}
 };
+ServoMonitorSample activeServo[2] = {
+  {0, 0, -1, ServoReleaseStatus::Unknown},
+  {0, 0, -1, ServoReleaseStatus::Unknown}
+};
 uint32_t lastSeatCheckMs = 0;
+uint32_t lastActiveServoCheckMs = 0;
+uint8_t nextActiveServo = 0;
+
+void updateActiveServoFeedback() {
+  if (sitting_down) return;  // Seated feedback is read by releaseSeatedLegs().
+  const uint32_t now = millis();
+  if (now - lastActiveServoCheckMs < 200) return;
+  lastActiveServoCheckMs = now;
+  const uint8_t leg = nextActiveServo;
+  nextActiveServo ^= 1;
+  auto& sample = activeServo[leg];
+  sample.moving = -1;
+  if (sms_sts.FeedBack(ID[leg]) >= 0 && !sms_sts.Error) {
+    sample.position = sms_sts.ReadPos(-1);
+    sample.moving = sms_sts.ReadMove(-1);
+  }
+}
 
 void releaseSeatedLegs() {
   const uint32_t now = millis();
@@ -640,6 +658,7 @@ void loop()
   // 设置轮部电机输出
   motor1.move();
   motor2.move();
+  updateActiveServoFeedback();
 
   static bool wasIdleBalanceActive = false;
   static bool statusLedActive = false;
@@ -682,7 +701,7 @@ void loop()
     statusLedActive = true;
   } else if (statusLedActive) {
     if (!isBlinking && leds[0] == lastStatusColor) {
-      setLEDColor(dragon_head_mode ? CRGB::Purple : CRGB::Black);
+      setLEDColor(CRGB::Black);
     }
     statusLedActive = false;
   }
@@ -699,8 +718,16 @@ void loop()
     balance.mode, balance.requested, wrobot.joyy == 0, balance.releaseMs,
     LQR_distance, balance.hasReference ? balance.reference : NAN,
     0.0f, manualHeightBase, false, wrobot.joyx != 0,
-    sitting_down ? seatedServo[0] : ServoMonitorSample{Position[0], 0, -1, ServoReleaseStatus::Unknown},
-    sitting_down ? seatedServo[1] : ServoMonitorSample{Position[1], 0, -1, ServoReleaseStatus::Unknown}
+    sitting_down ? seatedServo[0] : ServoMonitorSample{Position[0], activeServo[0].position, activeServo[0].moving, ServoReleaseStatus::Unknown},
+    sitting_down ? seatedServo[1] : ServoMonitorSample{Position[1], activeServo[1].position, activeServo[1].moving, ServoReleaseStatus::Unknown},
+    motor1.shaft_angle, motor2.shaft_angle,
+    motor1.shaft_velocity, motor2.shaft_velocity,
+    balance.pitchWithinLimit, balance.rateWithinLimit, balance.speedWithinLimit,
+    normalBalanceSelected ? balance.pitchControl : angle_control,
+    normalBalanceSelected ? balance.rateControl : gyro_control,
+    normalBalanceSelected ? balance.speedControl : speed_control,
+    normalBalanceSelected ? balance.positionControl : distance_control,
+    LQR_u, YAW_output, desired_wheel_speed
   }, monitorJumpEvents);
   monitorJumpEvents = 0;
 
@@ -764,6 +791,7 @@ bool lqr_balance_loop()
   }
  
   const float desiredSpeed = speed_target_coeff * lpf_joyy(wrobot.joyy);
+  desired_wheel_speed = desiredSpeed;
   speed_control = pid_speed(LQR_speed - desiredSpeed);
 
   // 检测轮子差速，判断轮子是否离地
@@ -1118,7 +1146,7 @@ void yaw_loop()
 
   // 2. 根据abs(wrobot.joyx)，提高PID响应，临时放大系数
   float yaw_angle_fator = 1.0f;
-  if( wrobot.joyy == 0 && abs(wrobot.joyx) > 10 && !dragon_head_mode){ // 原地打转
+  if( wrobot.joyy == 0 && abs(wrobot.joyx) > 10){ // 原地打转
     yaw_angle_fator = map( abs(wrobot.joyx), 0, 100, 1.0, 2.0); 
     // 根据转向速度，智能计算wrobot.height 
     // abs(wrobot.joyx) 范围0到100，默认0，输出范围20-50,默认 30
@@ -1255,19 +1283,9 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
     return;
   }
 
-      // 龙头模式
-    if (remoteData.btnStart && !last_btnStart) {
-      dragon_head_mode = !dragon_head_mode; // 切换模式
-      if (dragon_head_mode) {
-        setLEDColor(CRGB::Purple); // 紫色LED标识龙头模式
-      } else {
-        setLEDColor(CRGB::Black);  // 关闭LED
-      }
-    }
-
-    // 前后移动：普通模式用左摇杆，龙头模式用右摇杆
+    // 前後移動固定使用左搖桿 Y 軸
     int convertedDriveY = constrain(
-      map(dragon_head_mode ? remoteData.joyRVert : remoteData.joyLVert, 0, 65535, 100, -100),  // 原始0~65535，目标100~-100
+      map(remoteData.joyLVert, 0, 65535, 100, -100),  // 原始0~65535，目標100~-100
       -100, 100
     );
     if(abs(convertedDriveY) > deadZone) {    // 前后运动 -100 到 100
@@ -1276,38 +1294,21 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
       wrobot.joyy = 0;
     } 
 
-    // 左右转向 左摇杆X轴：先映射到-100~100，再按比例放大到-100~100
-    if(!dragon_head_mode){ // 普通模式
-      convertedJ1PotX = constrain(
-        map(remoteData.joyLHori, 0, 65535, -100, 100),  
-        -100, 100
-      );
-      if(abs(convertedJ1PotX) > deadZone
-          && ( (last_convertedJ1PotX > 0 &&  convertedJ1PotX >= last_convertedJ1PotX ) 
-              || (last_convertedJ1PotX < 0 &&  convertedJ1PotX <= last_convertedJ1PotX)
-          )) { // 左右运动  -100 到 100
-        wrobot.joyx = convertedJ1PotX; 
-      } else {
-        wrobot.joyx = 0;
-      }
-
-    }else{ // 龙头模式
-      convertedJ2PotX = constrain(
-        map(remoteData.joyRHori, 0, 65535, -100, 100),  
-        -100, 100
-      );
-      if(abs(convertedJ2PotX) > deadZone
-      && ( (last_convertedJ2PotX > 0 &&  convertedJ2PotX >= last_convertedJ2PotX ) 
-              || (last_convertedJ2PotX <0 &&  convertedJ2PotX <= last_convertedJ2PotX )
-      )) { // 左右运动  -100 到 100
-        wrobot.joyx = convertedJ2PotX * dragon_joyx_factor; 
-      } else {
-        wrobot.joyx = 0;
-      }
+    // 左右轉向固定使用左搖桿 X 軸
+    convertedJ1PotX = constrain(
+      map(remoteData.joyLHori, 0, 65535, -100, 100),
+      -100, 100
+    );
+    if(abs(convertedJ1PotX) > deadZone
+        && ( (last_convertedJ1PotX > 0 && convertedJ1PotX >= last_convertedJ1PotX)
+            || (last_convertedJ1PotX < 0 && convertedJ1PotX <= last_convertedJ1PotX)
+        )) {
+      wrobot.joyx = convertedJ1PotX;
+    } else {
+      wrobot.joyx = 0;
     }
 
     last_convertedJ1PotX = convertedJ1PotX;
-    last_convertedJ2PotX = convertedJ2PotX;
 
    
     // 智能计算wrobot.height ，根据前后速度，
@@ -1349,7 +1350,7 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
       !isExecutingAction && !obstacle_mode && !obstacle_enconter_count && !super_balance_mode && !is_falling && !jump_pre_flag &&
       !jump_flag && !wrobot.jump && abs(LQR_angle) < 10.0f && abs(LQR_speed) < 0.5f &&
       abs(convertedDriveY) <= deadZone &&
-      abs(dragon_head_mode ? convertedJ2PotX : convertedJ1PotX) <= deadZone) {
+      abs(convertedJ1PotX) <= deadZone) {
     consoleTriggerConsumed = true;
     actionConsole = true;
     return;
