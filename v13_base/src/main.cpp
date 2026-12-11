@@ -1118,7 +1118,7 @@ void leg_loop()
   float roll_angle = (float)mpu6050.getAngleX() + roll_adjust; // 加上roll角度偏差
   leg_position_add = pid_roll_angle(lpf_roll(roll_angle));
 
-  // 左后腿默认等于 wrobot.height
+  // wrobot.height 是實際伸腿目標；leg_height_base 是相對基準，兩者不可互相抵消。
   left_height = wrobot.height;
   right_height = wrobot.height;
   LegHeightDiff = 0; // 初始化 roll 角度补偿值
@@ -1132,7 +1132,7 @@ void leg_loop()
     if (wrobot.joyx > 10  && abs(wrobot.joyy) > 10) 
     {
       // 左脚抬高
-      left_height = wrobot.height + LegHeightDiff ;
+      left_height = wrobot.height + LegHeightDiff;
       // Serial.print("左脚抬高");
     } 
     else if (wrobot.joyx < -10  && abs(wrobot.joyy) > 10) 
@@ -1141,13 +1141,17 @@ void leg_loop()
       right_height = wrobot.height + LegHeightDiff;
       // Serial.print("右脚抬高");
     } 
+
+  // 移動補償可能把單側腿高推到手動控制範圍之外；限制實際腿高命令。
+  left_height = constrain(left_height, 5.0f, 45.0f);
+  right_height = constrain(right_height, 5.0f, 45.0f);
   
   // 根据新的高度计算舵机位置
   // id[0] 正面看右手，id[1] 正面看左手
   // 2047是舵机中间位置，8.4是系数，32是默认高度，最高80，最低32
   // const int LEG_HEIGHT_BASE   这值越小，机身越高，实测范围 0（最高），52（最低）
-  Position[0] = 2047  + 8.4 * (left_height - leg_height_base) - leg_position_add;
-  Position[1] = 2047  - 8.4 * (right_height - leg_height_base) - leg_position_add;
+  Position[0] = 2047 + 8.4f * (left_height - leg_height_base) - leg_position_add;
+  Position[1] = 2047 - 8.4f * (right_height - leg_height_base) - leg_position_add;
 
   // 舵机1：限制在 SERVO0_MIN（下限）~ SERVO0_MAX（上限），和原逻辑一致
   Position[0] = constrain(Position[0], SERVO0_MIN, SERVO0_MAX);
