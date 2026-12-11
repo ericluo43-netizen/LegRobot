@@ -248,6 +248,24 @@ int calibrationOfs_flag = 0;
 
 // 倒地恢复计数
 int fallRecoveryResetCounter = 0;
+enum class FallRecoveryPhase : uint8_t {
+  Normal, Confirming, Clearing, Attempting, WaitingForUser
+};
+FallRecoveryPhase fallRecoveryPhase = FallRecoveryPhase::Normal;
+uint32_t fallPhaseStartedMs = 0;
+uint32_t fallConfirmedSinceMs = 0;
+float fallAttemptStartAngle = 0.0f;
+uint8_t fallRecoveryAttempt = 0;
+bool lastFallRbPressed = false;
+uint8_t pendingTorqueRelease = 0;
+constexpr float FALL_DETECT_ANGLE_DEG = 35.0f;
+constexpr uint32_t FALL_CONFIRM_MS = 250;
+constexpr uint32_t FALL_SERVO_PHASE_MS = 500;
+
+bool fallRecoveryLocked() { return fallRecoveryPhase != FallRecoveryPhase::Normal; }
+void clearFallRecoveryState();
+void updateFallRecovery(uint32_t now);
+void resetManualPose();
 
 // 快速下坠状态标志
 
@@ -286,6 +304,138 @@ typedef struct
 } Wrobot;
 Wrobot wrobot;
 
+void clearFallRecoveryState() {
+  wrobot.joyx = wrobot.joyy = wrobot.jump = wrobot.roll = wrobot.height = 0;
+  jump_flag = jump_pre_flag = 0;
+  place_jump_flag = forward_jump_flag = back_jump_flag = 0;
+  left_jump_flag = right_jump_flag = 0;
+  obstacle_mode = false;
+  obstacle_btn_down = 0;
+  obstacle_enconter_count = obstacle_pitch_adjust_count = obstacle_motor_go_count = 0;
+  obstacle_status = "";
+  actionConsole = false;
+  stopConsoleMotion();
+  setActionConsoleState(false, false);
+  isExecutingAction = false;
+  isPausing = false;
+  currentAction = NULL;
+  currentStepIndex = 0;
+  stand_up_count = 0;
+  is_falling = false;
+  fallRecoveryResetCounter = 0;
+  balance.interrupt();
+  resetZeroPoint();
+  motor1.target = motor2.target = 0;
+}
+
+void updateFallRecovery(uint32_t now) {
+  if (fallRecoveryPhase == FallRecoveryPhase::Normal) {
+    const bool tipped = robot_enabled && !sitting_down && isfinite(LQR_angle) &&
+                        fabsf(LQR_angle) >= FALL_DETECT_ANGLE_DEG;
+    if (!tipped) { fallConfirmedSinceMs = 0; return; }
+    fallConfirmedSinceMs = now;
+    fallRecoveryPhase = FallRecoveryPhase::Confirming;
+  }
+  if (fallRecoveryPhase == FallRecoveryPhase::Confirming) {
+    if (!robot_enabled || sitting_down || !isfinite(LQR_angle) ||
+        fabsf(LQR_angle) < FALL_DETECT_ANGLE_DEG) {
+      fallRecoveryPhase = FallRecoveryPhase::Normal;
+      fallConfirmedSinceMs = 0;
+      return;
+    }
+    if (now - fallConfirmedSinceMs < FALL_CONFIRM_MS) return;
+    clearFallRecoveryState();
+    fallRecoveryPhase = FallRecoveryPhase::Clearing;
+    fallPhaseStartedMs = now;
+    fallAttemptStartAngle = LQR_angle;
+    fallRecoveryAttempt = 0;
+  }
+  if (fallRecoveryPhase == FallRecoveryPhase::Clearing) {
+    motor1.target = motor2.target = 0;
+    if (now - fallPhaseStartedMs >= 200) {
+      pendingTorqueRelease = 0;
+      const bool leftEnabled = sms_sts.EnableTorque(ID[0], 1) && !sms_sts.Error;
+      const bool rightEnabled = sms_sts.EnableTorque(ID[1], 1) && !sms_sts.Error;
+      if (!leftEnabled || !rightEnabled) {
+        fallRecoveryPhase = FallRecoveryPhase::WaitingForUser;
+        fallPhaseStartedMs = now;
+        return;
+      }
+      fallRecoveryPhase = FallRecoveryPhase::Attempting;
+      fallPhaseStartedMs = now;
+      fallAttemptStartAngle = LQR_angle;
+      fallRecoveryAttempt = 1;
+      resetManualPose();
+      robot_enabled = true;
+      sitting_down = 0;
+      stand_up_count = 1;
+    }
+    return;
+  }
+  if (fallRecoveryPhase == FallRecoveryPhase::Attempting) {
+    const bool controllerReady = wasConnected && !xboxController.isWaitingForFirstNotification();
+    if (!controllerReady || !isfinite(LQR_angle)) {
+      fallRecoveryPhase = FallRecoveryPhase::WaitingForUser;
+      motor1.target = motor2.target = 0;
+      return;
+    }
+
+    motor1.target = motor2.target = 0;
+    const uint32_t phaseElapsed = now - fallPhaseStartedMs;
+    static uint8_t lastFallServoCommand = 0;
+    if (fallRecoveryAttempt == 1 && phaseElapsed < FALL_SERVO_PHASE_MS) {
+      if (lastFallServoCommand != 1) {
+        const float standHeight = 45.0f;
+        Position[0] = constrain(2047 + 8.4f * (standHeight - leg_height_base), SERVO0_MIN, SERVO0_MAX);
+        Position[1] = constrain(2047 - 8.4f * (standHeight - leg_height_base), SERVO1_MAX, SERVO1_MIN);
+        ACC[0] = ACC[1] = SERVO0_ACC;
+        Speed[0] = Speed[1] = 1000;
+        sms_sts.SyncWritePosEx(ID, 2, Position, Speed, ACC);
+        lastFallServoCommand = 1;
+      }
+    } else if (fallRecoveryAttempt == 1) {
+      Position[0] = SERVO0_MIN + 150;
+      Position[1] = SERVO1_MIN - 150;
+      ACC[0] = ACC[1] = 250;
+      Speed[0] = Speed[1] = 1000;
+      sms_sts.SyncWritePosEx(ID, 2, Position, Speed, ACC);
+      lastFallServoCommand = 2;
+      fallRecoveryAttempt = 2;
+      fallPhaseStartedMs = now;
+      fallAttemptStartAngle = LQR_angle;
+    } else if (phaseElapsed < FALL_SERVO_PHASE_MS) {
+      if (lastFallServoCommand != 3) {
+        const float standHeight = 45.0f;
+        Position[0] = constrain(2047 + 8.4f * (standHeight - leg_height_base), SERVO0_MIN, SERVO0_MAX);
+        Position[1] = constrain(2047 - 8.4f * (standHeight - leg_height_base), SERVO1_MAX, SERVO1_MIN);
+        ACC[0] = ACC[1] = SERVO0_ACC;
+        Speed[0] = Speed[1] = 1000;
+        sms_sts.SyncWritePosEx(ID, 2, Position, Speed, ACC);
+        lastFallServoCommand = 3;
+      }
+    } else {
+      if (lastFallServoCommand != 4) {
+        Position[0] = SERVO0_MIN + 150;
+        Position[1] = SERVO1_MIN - 150;
+        ACC[0] = ACC[1] = 250;
+        Speed[0] = Speed[1] = 1000;
+        sms_sts.SyncWritePosEx(ID, 2, Position, Speed, ACC);
+        lastFallServoCommand = 4;
+      }
+      fallRecoveryPhase = FallRecoveryPhase::WaitingForUser;
+      fallPhaseStartedMs = now;
+      motor1.target = motor2.target = 0;
+      robot_enabled = false;
+      sitting_down = 1;
+      stand_up_count = 0;
+      resetManualPose();
+    }
+    return;
+  }
+  if (fallRecoveryPhase == FallRecoveryPhase::WaitingForUser) {
+    motor1.target = motor2.target = 0;
+  }
+}
 
 void setup()
 {
@@ -398,7 +548,7 @@ void updateDpadPose() {
   const uint32_t now = millis();
   const uint32_t elapsedMs = now - previousMs;
   previousMs = now;
-  if (!wasConnected || !robot_enabled || sitting_down || stand_up_count || is_falling ||
+  if (!wasConnected || !robot_enabled || sitting_down || stand_up_count || is_falling || fallRecoveryLocked() ||
       actionConsole || isExecutingAction || obstacle_mode || obstacle_enconter_count ||
       jump_pre_flag || jump_flag || wrobot.jump) return;
 
@@ -414,7 +564,6 @@ void updateDpadPose() {
 
 // Snapshot the goal actually sent. Position[] is reused by other control paths.
 s16 seatedGoal[2];
-uint8_t pendingTorqueRelease = 0;
 ServoMonitorSample seatedServo[2] = {
   {0, 0, -1, ServoReleaseStatus::Unknown},
   {0, 0, -1, ServoReleaseStatus::Unknown}
@@ -488,6 +637,7 @@ void loop()
   mpu6050.update();       // IMU数据更新
 
   const bool normalBalanceSelected = lqr_balance_loop();
+  updateFallRecovery(millis());
 
   yaw_loop();             // yaw轴转向控制
 
@@ -508,7 +658,7 @@ void loop()
   wrobot.joyx_last = wrobot.joyx;
   wrobot.joyy_last = wrobot.joyy;
 
-  const bool spinEligible = robot_enabled && !sitting_down && !stand_up_count &&
+  const bool spinEligible = robot_enabled && !sitting_down && !stand_up_count && !fallRecoveryLocked() &&
                             !is_falling && !jump_flag && !jump_pre_flag &&
                             !wrobot.jump && !obstacle_mode && !obstacle_enconter_count &&
                             !actionConsole && !isExecutingAction;
@@ -517,11 +667,11 @@ void loop()
                                         LQR_gyro, LQR_speed, LQR_u);
   motor1.target = (-0.5) * (LQR_u + YAW_output) - spin;
   motor2.target = (-0.5) * (LQR_u - YAW_output) + spin;
-  bool attitudeProtection = false;
+  bool attitudeProtection = fallRecoveryLocked();
 
   // fallRecoveryResetCounter作用：防止小车倒地后某个角度，陷入循环，motor.target一直=0
   // 向后倒地-31度，向前倒地（带支架）52度
-  if ( ( 
+  if (!fallRecoveryLocked() && (
           (LQR_angle < -30.0f  && fallRecoveryResetCounter < 130) // 向后倒地
           || (LQR_angle > 35.0f && fallRecoveryResetCounter < 400) // 向前倒底 实测角度小于52度，并且完全倒地耗时较长
         )   
@@ -534,14 +684,14 @@ void loop()
   }
 
   // 大仰角倒地，轮子就不要转了 修改
-  if (abs(LQR_angle) > 120.0f) {
+  if (!fallRecoveryLocked() && abs(LQR_angle) > 120.0f) {
       attitudeProtection = true;
       motor1.target = 0;
       motor2.target = 0;
   }
 
   // 达到平衡角度后，重置重置计数器
-  if( abs(LQR_angle) < 25.0f){
+  if(!fallRecoveryLocked() && abs(LQR_angle) < 25.0f){
     fallRecoveryResetCounter = 0;
   }
   // Serial.println(String(LQR_angle));
@@ -575,6 +725,10 @@ void loop()
     motor1.target = 1.5; // 脉冲
     motor2.target = 1.5;
   } 
+
+  if (fallRecoveryLocked()) {
+    motor1.target = motor2.target = 0;
+  }
 
   // 站立计数
   if( stand_up_count > 0){
@@ -910,7 +1064,7 @@ void leg_loop()
   // Serial.println(z_accel);
 
   // 2 触发重力感应-向下
-  if (z_accel > zaccel_threshold  && !is_falling 
+  if (!fallRecoveryLocked() && z_accel > zaccel_threshold && !is_falling
     && stand_up_count == 0
     && roll_adjust == original_roll_adjust
     && leg_height_base == original_leg_height_base
@@ -931,6 +1085,8 @@ void leg_loop()
   }
 
   //  下坠重力感应后舵机结束判断与恢复逻辑
+  if (fallRecoveryLocked()) return;
+
   if (is_falling) {
     if (!sms_sts.ReadMove(ID[0]) && !sms_sts.ReadMove(ID[1])) {
       is_falling = false;
@@ -1237,7 +1393,7 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
   if (remoteData.trigRT == 0) consoleTriggerConsumed = false;
   const bool rbPressed = remoteData.btnRB && !last_btnRB;
   last_btnRB = remoteData.btnRB;
-  const bool requestSit = robot_enabled && rbCanSit && rbPressed;
+  const bool requestSit = robot_enabled && rbCanSit && rbPressed && !fallRecoveryLocked();
   if (actionConsole && (trigRT_started || requestSit)) {
     if (trigRT_started) consoleTriggerConsumed = true;
     actionConsole = false;
@@ -1335,6 +1491,30 @@ void processControllerData(const XboxControllerNotificationParser& remoteData) {
   }
 
   // 跳跃 右摇杆按键
+  const bool fallRbPressed = remoteData.btnRB && !lastFallRbPressed;
+  lastFallRbPressed = remoteData.btnRB;
+  if (fallRecoveryPhase == FallRecoveryPhase::WaitingForUser && fallRbPressed &&
+      wasConnected && !xboxController.isWaitingForFirstNotification()) {
+    pendingTorqueRelease = 0;
+    const bool leftEnabled = sms_sts.EnableTorque(ID[0], 1) && !sms_sts.Error;
+    const bool rightEnabled = sms_sts.EnableTorque(ID[1], 1) && !sms_sts.Error;
+    if (!leftEnabled || !rightEnabled) return;
+    resetManualPose();
+    robot_enabled = true;
+    sitting_down = 0;
+    stand_up_count = 1;
+    fallRecoveryPhase = FallRecoveryPhase::Normal;
+    fallConfirmedSinceMs = 0;
+    fallRecoveryResetCounter = 0;
+    motor1.target = motor2.target = 0;
+    return;
+  }
+  if (fallRecoveryLocked()) {
+    wrobot.joyx = wrobot.joyy = wrobot.jump = wrobot.roll = wrobot.height = 0;
+    last_btnRS = remoteData.btnRS;
+    return;
+  }
+
   if (remoteData.btnRS && !last_btnRS  && robot_enabled) { // 1=true，0=false
     wrobot.jump = 1; // 跳跃
     place_jump_flag = 1; // 跳跃
